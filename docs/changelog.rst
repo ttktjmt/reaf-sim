@@ -1,8 +1,27 @@
 Changelog
 =========
 
-Upcoming Version (not yet released)
------------------------------------
+Version 1.1.1 (December 16, 2026)
+---------------------------------
+
+- Added ``use_default_post_processors`` option to :func:`~reaf.simulation.torch.randomize_field` to opt out of default
+  field post-processors (such as ``body_inertia`` rescaling on ``body_mass``) directly.
+- Added ``reduce`` option (and optional ``env_mask``) to :meth:`~reaf.simulation.torch.TaskLayer.get_episode_metrics`
+  and :meth:`~reaf.simulation.torch.MetricProvider.get_episode_metrics` to return unreduced ``(nworld,)`` per-world
+  metric tensors.
+- Added :meth:`~reaf.simulation.torch.Device.privileged_measurements_keys` and ``privileged_measurements`` on
+  :class:`~reaf.simulation.torch.ActuatorDevice`, :class:`~reaf.simulation.torch.ArticulatedDevice`, and
+  :class:`~reaf.simulation.torch.FreeDevice` to preserve clean pre-processor readings under
+  ``privileged/<device>/<field>``.
+- Added :class:`~reaf.simulation.torch.EncoderBias` and ``flat_scene.DeviceLayer.command_measurement_processors`` for
+  coupled command/measurement processors at the device boundary.
+- Added ``enable_grad`` option to :class:`~reaf.simulation.torch.Environment` and
+  :class:`~reaf.simulation.torch.flat_scene.Environment` to preserve PyTorch autograd through
+  :class:`~reaf.simulation.torch.TaskLayer` and custom differentiable :class:`~reaf.simulation.torch.DeviceLayer`
+  implementations (e.g., learned world models).
+- Added :class:`~reaf.simulation.torch.RangefinderDevice` for site and camera depth sensing.
+- Replaced ``dm-tree`` with ``optree`` (via ``gdm_robotics.interfaces.types``) to remove the transitive ``dm-tree``
+  dependency and added Python 3.15 support.
 
 Version 1.1.0 (November 23, 2026)
 ---------------------------------

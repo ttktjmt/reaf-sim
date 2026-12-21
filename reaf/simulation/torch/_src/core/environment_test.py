@@ -25,6 +25,7 @@ from dm_env import specs
 from gdm_robotics.interfaces import types as gdmr_types
 import mujoco
 import numpy as np
+from reaf.core import commands_processor as core_commands_processor
 from reaf.core import features_observer
 from reaf.core import features_producer as core_features_producer
 from reaf.core import logger as logger_module
@@ -187,12 +188,81 @@ class ConstantRewardProvider(reward_provider.RewardProvider):
     )
 
 
-class StaggeredTerminationChecker(termination_checker.TerminationChecker):
-  """Truncates each env when time exceeds a per-env timeout."""
+class _VectorDiscountProvider(discount_provider_module.DiscountProvider):
+  """Returns a constant discount tensor with a trailing singleton dim."""
 
-  def __init__(self, timeouts: torch.Tensor, time_feature_name: str):
+  def __init__(self, nworld: int, xpu_device: str, value: float = 0.5):
+    self._nworld = nworld
+    self._xpu_device = xpu_device
+    self._value = value
+
+  @property
+  def name(self) -> str:  # pyrefly: ignore[bad-override]
+    return "vector_discount"
+
+  def required_features_keys(self) -> set[str]:
+    return set()
+
+  def discount_spec(self) -> specs.Array:
+    return specs.Array(shape=(1,), dtype=np.float32)
+
+  def compute_discount(
+      self,
+      required_features: Mapping[str, torch.Tensor],
+      termination_state: torch.Tensor,
+  ) -> torch.Tensor:
+    _ = required_features, termination_state
+    return torch.full(
+        (self._nworld, 1),
+        self._value,
+        dtype=torch.float32,
+        device=self._xpu_device,
+    )
+
+
+class _VectorRewardProvider(reward_provider.RewardProvider):
+  """Returns per-world non-zero rewards with a trailing singleton dim."""
+
+  def __init__(self, nworld: int, xpu_device: str):
+    self._nworld = nworld
+    self._xpu_device = xpu_device
+
+  @property
+  def name(self) -> str:  # pyrefly: ignore[bad-override]
+    return "vector_reward"
+
+  def required_features_keys(self) -> set[str]:
+    return set()
+
+  def reward_spec(self) -> specs.Array:
+    return specs.Array(shape=(1,), dtype=np.float32)
+
+  def compute_reward(
+      self, required_features: Mapping[str, torch.Tensor]
+  ) -> torch.Tensor:
+    _ = required_features
+    return torch.arange(
+        1,
+        self._nworld + 1,
+        dtype=torch.float32,
+        device=self._xpu_device,
+    ).unsqueeze(-1)
+
+
+class StaggeredTerminationChecker(termination_checker.TerminationChecker):
+  """Ends each env with `result` when time exceeds a per-env timeout."""
+
+  def __init__(
+      self,
+      timeouts: torch.Tensor,
+      time_feature_name: str,
+      result: termination_checker.TerminationResult = (
+          termination_checker.TerminationResult.TRUNCATE
+      ),
+  ):
     self._timeouts = timeouts
     self._time_feature_name = time_feature_name
+    self._result = result
 
   def name(self) -> str:
     return "staggered_termination"
@@ -203,7 +273,7 @@ class StaggeredTerminationChecker(termination_checker.TerminationChecker):
     time = required_features[self._time_feature_name]
     return torch.where(
         time > self._timeouts + 1e-6,
-        termination_checker.TerminationResult.TRUNCATE,
+        self._result,
         termination_checker.TerminationResult.DO_NOT_TERMINATE,
     )
 
@@ -287,14 +357,28 @@ class StepSumMetricProvider(metric_provider_module.MetricProvider):
       self._steps.masked_fill_(env_mask, 0)
 
   def get_episode_metrics(
-      self, env_mask: torch.Tensor
+      self,
+      env_mask: torch.Tensor | None = None,
+      *,
+      reduce: bool = True,
   ) -> dict[str, torch.Tensor]:
-    denom = env_mask.sum().clamp(min=1).to(torch.float32)
+    if not reduce:
+      if env_mask is not None:
+        raise ValueError("env_mask cannot be set when reduce=False.")
+      return {
+          "time_sum": self._sums.clone(),
+          "steps": self._steps.to(torch.float32),
+      }
+    mask = (
+        torch.ones_like(self._steps, dtype=torch.bool)
+        if env_mask is None
+        else env_mask
+    )
+    denom = mask.sum().clamp(min=1).to(torch.float32)
     return {
-        "time_sum": torch.where(env_mask, self._sums, 0.0).sum() / denom,
+        "time_sum": torch.where(mask, self._sums, 0.0).sum() / denom,
         "steps": (
-            torch.where(env_mask, self._steps.to(torch.float32), 0.0).sum()
-            / denom
+            torch.where(mask, self._steps.to(torch.float32), 0.0).sum() / denom
         ),
     }
 
@@ -475,6 +559,13 @@ def _build_pendulum_env(
     loggers: Sequence[logger_module.Logger] = (),
     features_producers: Sequence[feature_producer_module.FeatureProducer] = (),
     use_default_observation_adapter: bool = False,
+    custom_reward_provider: reward_provider.RewardProvider | None = None,
+    custom_discount_provider: (
+        discount_provider_module.DiscountProvider | None
+    ) = None,
+    termination_result: termination_checker.TerminationResult = (
+        termination_checker.TerminationResult.TRUNCATE
+    ),
 ) -> environment.Environment:
   """Builds a simple pendulum environment for testing."""
   mj_spec = mujoco.MjSpec.from_string(_PENDULUM_XML)
@@ -494,12 +585,21 @@ def _build_pendulum_env(
       control_timestep=control_timestep,
   )
 
-  reward = ConstantRewardProvider(nworld=nworld, xpu_device=xpu_device)
-  discount = DefaultDiscountProvider(nworld=nworld, xpu_device=xpu_device)
+  reward = (
+      custom_reward_provider
+      if custom_reward_provider is not None
+      else ConstantRewardProvider(nworld=nworld, xpu_device=xpu_device)
+  )
+  discount = (
+      custom_discount_provider
+      if custom_discount_provider is not None
+      else DefaultDiscountProvider(nworld=nworld, xpu_device=xpu_device)
+  )
   terminations = [
       StaggeredTerminationChecker(
           timeouts=timeouts,
           time_feature_name="time",
+          result=termination_result,
       ),
   ]
   task_layer = task_layer_module.TaskLayer(
@@ -782,6 +882,20 @@ class WarpEnvironmentTest(parameterized.TestCase):
     def assert_world_metrics(
         w0_sum: float, w1_sum: float, w0_steps: float, w1_steps: float
     ) -> None:
+      per_world = env.task_layer.get_episode_metrics(reduce=False)
+      torch.testing.assert_close(
+          per_world["time_sum"],
+          torch.tensor([w0_sum, w1_sum], device=self.XPU_DEVICE),
+      )
+      torch.testing.assert_close(
+          per_world["steps"],
+          torch.tensor([w0_steps, w1_steps], device=self.XPU_DEVICE),
+      )
+      ep_all = env.task_layer.get_episode_metrics()
+      torch.testing.assert_close(
+          ep_all["time_sum"],
+          torch.tensor(0.5 * (w0_sum + w1_sum), device=self.XPU_DEVICE),
+      )
       ep_w0 = env.task_layer.get_episode_metrics(w0)
       ep_w1 = env.task_layer.get_episode_metrics(w1)
       torch.testing.assert_close(
@@ -1201,6 +1315,100 @@ class WarpEnvironmentTest(parameterized.TestCase):
         check_dtype=False,
     )
 
+  @parameterized.parameters(
+      environment.AutoResetMode.SYNC,
+      environment.AutoResetMode.NO_SYNC,
+      environment.AutoResetMode.DISABLED,
+  )
+  def test_multidim_reward_and_discount_preserve_shape(
+      self, mode: environment.AutoResetMode
+  ) -> None:
+    """Multi-dim reward/discount tensors keep shape across termination and reset."""
+    nworld = 4
+    timeouts = torch.tensor(
+        [0.04, 0.04, 0.08, 0.08], dtype=torch.float32, device=self.XPU_DEVICE
+    )
+    env = _build_pendulum_env(
+        nworld=nworld,
+        xpu_device=self.XPU_DEVICE,
+        timeouts=timeouts,
+        impl=self.IMPL,
+        auto_reset_mode=mode,
+        custom_reward_provider=_VectorRewardProvider(
+            nworld=nworld, xpu_device=self.XPU_DEVICE
+        ),
+        custom_discount_provider=_VectorDiscountProvider(
+            nworld=nworld, xpu_device=self.XPU_DEVICE, value=0.5
+        ),
+        termination_result=termination_checker.TerminationResult.TERMINATE,
+    )
+    action = {
+        "motor_ctrl": torch.zeros(
+            1, dtype=torch.float32, device=self.XPU_DEVICE
+        )
+    }
+
+    ts = env.reset()
+    self.assertEqual(ts.reward.shape, (nworld, 1))
+    self.assertEqual(ts.discount.shape, (nworld, 1))
+    torch.testing.assert_close(
+        ts.reward,
+        torch.zeros((nworld, 1), dtype=torch.float32, device=self.XPU_DEVICE),
+    )
+    torch.testing.assert_close(
+        ts.discount,
+        torch.ones((nworld, 1), dtype=torch.float32, device=self.XPU_DEVICE),
+    )
+
+    # Step 3 times (0.06s): worlds 0, 1 terminate while worlds 2, 3 continue.
+    for _ in range(3):
+      ts = env.step(action)
+    self.assertEqual(ts.reward.shape, (nworld, 1))
+    self.assertEqual(ts.discount.shape, (nworld, 1))
+    torch.testing.assert_close(
+        ts.reward,
+        torch.tensor(
+            [[1.0], [2.0], [3.0], [4.0]],
+            dtype=torch.float32,
+            device=self.XPU_DEVICE,
+        ),
+    )
+    torch.testing.assert_close(
+        ts.discount,
+        torch.tensor(
+            [[0.0], [0.0], [0.5], [0.5]],
+            dtype=torch.float32,
+            device=self.XPU_DEVICE,
+        ),
+    )
+
+    # Partial reset of terminated worlds 0, 1 (auto-reset or manual).
+    if mode is environment.AutoResetMode.DISABLED:
+      ts = env.reset_with_options(
+          options=env.default_reset_options(),
+          env_mask=ts.last(),  # pyrefly: ignore[bad-argument-type]
+      )
+    else:
+      ts = env.step(action)
+    self.assertEqual(ts.reward.shape, (nworld, 1))
+    self.assertEqual(ts.discount.shape, (nworld, 1))
+    torch.testing.assert_close(
+        ts.reward,
+        torch.tensor(
+            [[0.0], [0.0], [3.0], [4.0]],
+            dtype=torch.float32,
+            device=self.XPU_DEVICE,
+        ),
+    )
+    torch.testing.assert_close(
+        ts.discount,
+        torch.tensor(
+            [[1.0], [1.0], [0.5], [0.5]],
+            dtype=torch.float32,
+            device=self.XPU_DEVICE,
+        ),
+    )
+
   def test_environment_rejects_core_observation_space_adapter(self):
     core_adapter = mock.create_autospec(
         core_observation_space_adapter.ObservationSpaceAdapter, instance=True
@@ -1462,6 +1670,179 @@ class EnvironmentSetConstTest(parameterized.TestCase):
     set_const.assert_not_called()
     # One forward at startup and one after reset.
     self.assertLen(forward_calls, 2)
+
+
+class _LinearDeviceLayer:
+  sim, nworld, xpu_device = None, 2, "cpu"
+
+  def __init__(self):
+    self.x = torch.ones((2, 1))
+    self.t = torch.zeros(2)
+    self.home_qpos = torch.zeros(3)
+
+  def forward(self) -> None:
+    pass
+
+  def end_stepping(self, env_mask: torch.Tensor | None = None) -> None:
+    del env_mask
+
+  def commands_spec(self) -> dict[str, gdmr_types.UnboundedArraySpec]:
+    return {"u": gdmr_types.UnboundedArraySpec((2, 1), np.float32)}
+
+  def measurements_spec(self) -> dict[str, specs.Array]:
+    return {
+        "x": specs.Array((2, 1), np.float32),
+        "time": specs.Array((2,), np.float32),
+        "home_qpos": specs.Array((3,), np.float32),
+    }
+
+  def reset(self, env_mask: torch.Tensor) -> None:
+    self.x = torch.where(env_mask[:, None], 1.0, self.x)
+    self.t = torch.where(env_mask, 0.0, self.t)
+
+  def begin_stepping(
+      self, env_mask: torch.Tensor | None = None
+  ) -> dict[str, torch.Tensor]:
+    del env_mask
+    return {"x": self.x.detach(), "time": self.t, "home_qpos": self.home_qpos}
+
+  def step(
+      self, commands: Mapping[str, torch.Tensor]
+  ) -> dict[str, torch.Tensor]:
+    self.x = 0.5 * self.x + 2.0 * commands["u"]
+    self.t = self.t + 0.02
+    return {"x": self.x, "time": self.t, "home_qpos": self.home_qpos}
+
+
+class _ScaleCommandsProcessor(core_commands_processor.CommandsProcessor):
+
+  @property
+  def name(self) -> str:
+    return "scale_cmd"
+
+  def process_commands(  # pyrefly: ignore[bad-override]
+      self, consumed_commands: Mapping[str, torch.Tensor]
+  ) -> dict[str, torch.Tensor]:
+    return {"u": 3.0 * consumed_commands["u"]}
+
+  def consumed_commands_spec(  # pyrefly: ignore[bad-override]
+      self,
+  ) -> dict[str, gdmr_types.UnboundedArraySpec]:
+    return {"u": gdmr_types.UnboundedArraySpec((2, 1), np.float32)}
+
+  def produced_commands_keys(self) -> set[str]:
+    return {"u"}
+
+  def reset(self, env_mask: torch.Tensor | None = None) -> None:
+    del env_mask
+
+
+class _ScaleFeatureProducer(feature_producer_module.FeatureProducer):
+
+  @property
+  def name(self) -> str:
+    return "scale_feat"
+
+  def produce_features(
+      self, features: Mapping[str, torch.Tensor]
+  ) -> dict[str, torch.Tensor]:
+    return {"scaled_x": 4.0 * features["x"]}
+
+  def produced_features_spec(self) -> dict[str, specs.Array]:
+    return {"scaled_x": specs.Array((2, 1), np.float32)}
+
+  def required_features_keys(self) -> set[str]:
+    return {"x"}
+
+  def reset(self, env_mask: torch.Tensor | None = None) -> None:
+    del env_mask
+
+
+class _ScaledXRewardProvider(reward_provider.RewardProvider):
+
+  def name(self) -> str:
+    return "scaled_x_reward"
+
+  def compute_reward(
+      self, features: Mapping[str, torch.Tensor]
+  ) -> torch.Tensor:
+    return features["scaled_x"].squeeze(-1)
+
+  def reward_spec(self) -> specs.Array:
+    return specs.Array((), np.float32)
+
+  def required_features_keys(self) -> set[str]:
+    return {"scaled_x"}
+
+  def reset(self, env_mask: torch.Tensor | None = None) -> None:
+    del env_mask
+
+
+class EnvironmentEnableGradTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      (environment.AutoResetMode.SYNC, 0.0),
+      (environment.AutoResetMode.NO_SYNC, 0.0),
+      (environment.AutoResetMode.DISABLED, 72.0),
+  )
+  def test_enable_grad_and_partial_reset(self, mode, expected_u1_grad_world0):
+    metrics = StepSumMetricProvider(nworld=2, xpu_device="cpu")
+    logger = RecordingLogger(keys=("x",))
+    task_layer = task_layer_module.TaskLayer(
+        commands_processors=[_ScaleCommandsProcessor()],
+        features_producers=[_ScaleFeatureProducer()],
+        reward_provider=_ScaledXRewardProvider(),
+        termination_checkers=[
+            StaggeredTerminationChecker(torch.tensor([0.01, 10.0]), "time")
+        ],
+        metric_provider=metrics,
+        loggers=[logger],
+        xpu_device="cpu",
+        nworld=2,
+    )
+    env = environment.Environment(
+        device_layer=_LinearDeviceLayer(),  # pyrefly: ignore[bad-argument-type]
+        task_layer=task_layer,
+        environment_reset=PendulumReset(),
+        auto_reset_mode=mode,
+    )
+    env.reset()
+    u_off = torch.ones((2, 1), requires_grad=True)
+    ts_off = env.step({"u": u_off})
+    self.assertFalse(ts_off.observation["scaled_x"].requires_grad)
+    self.assertFalse(ts_off.reward.requires_grad)
+
+    env._enable_grad = True
+    with torch.no_grad():
+      ts_ng = env.step({"u": u_off})
+      self.assertFalse(ts_ng.observation["scaled_x"].requires_grad)
+      self.assertFalse(ts_ng.reward.requires_grad)
+    env.reset()
+    u0 = torch.ones((2, 1), requires_grad=True)
+    u1 = torch.tensor([[5.0], [2.0]], requires_grad=True)
+    u2 = torch.ones((2, 1), requires_grad=True)
+    ts1 = env.step({"u": u0})
+    if mode == environment.AutoResetMode.DISABLED:
+      mask = torch.eq(ts1.step_type, int(dm_env.StepType.LAST))
+      env.reset_with_options(options=env.default_reset_options(), env_mask=mask)
+    ts2 = env.step({"u": u1})
+    ts3 = env.step({"u": u2})
+    loss = (ts2.observation["scaled_x"] + ts3.observation["scaled_x"]).sum() + (
+        ts2.reward + ts3.reward
+    ).sum()
+    loss.backward()
+
+    # cmd = 3*u, x_{k+1} = 0.5*x_k + 6*u_k, scaled_x = 4*x, reward = scaled_x.
+    # Each step contributes (4 + 4) = 8 * x_k to loss. Under SYNC/NO_SYNC,
+    # world 0 auto-resets at the end of ts2 so u1[0] has 0 grad; under DISABLED,
+    # world 0 resets before ts2 so u1[0] drives ts2 and ts3 (grad = 72.0).
+    torch.testing.assert_close(u0.grad, torch.tensor([[0.0], [36.0]]))
+    torch.testing.assert_close(
+        u1.grad, torch.tensor([[expected_u1_grad_world0], [72.0]])
+    )
+    torch.testing.assert_close(u2.grad, torch.tensor([[48.0], [48.0]]))
+    self.assertFalse(metrics._sums.requires_grad)
+    self.assertFalse(logger.records[-1]["x"].requires_grad)
 
 
 if __name__ == "__main__":

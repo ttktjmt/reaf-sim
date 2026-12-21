@@ -106,6 +106,48 @@ def quat_inv(q: torch.Tensor, eps: float = 1e-9) -> torch.Tensor:
   return quat_conjugate(q) / q.pow(2).sum(dim=-1, keepdim=True).clamp(min=eps)
 
 
+def quat_slerp(
+    q0: torch.Tensor,
+    q1: torch.Tensor,
+    t: torch.Tensor | float,
+) -> torch.Tensor:
+  """Spherical linear interpolation between unit [w, x, y, z] quaternions.
+
+  Uses shortest-path hemisphere alignment and a normalized linear fallback for
+  very small angles.
+
+  Args:
+    q0: (..., 4) unit start quaternion(s).
+    q1: (..., 4) unit end quaternion(s).
+    t: Interpolation weight(s) in [0, 1] (unclamped), float or tensor of shape
+      (...) broadcastable with the leading batch dimensions of `q0` and `q1` (no
+      trailing singleton dimension).
+
+  Returns:
+    (..., 4) interpolated unit quaternion(s).
+  """
+  # Flip q1 onto q0's hemisphere for shortest-path interpolation.
+  dot = torch.sum(q0 * q1, dim=-1, keepdim=True)
+  neg = dot < 0.0
+  q1 = torch.where(neg, -q1, q1)
+  # Use where instead of abs so q0' * q1 == 0 keeps the +q1 branch gradient.
+  dot_abs = torch.where(neg, -dot, dot)
+  # Use >= so float16/bfloat16 (where 1.0 - eps rounds to 1.0) mask dot == 1.
+  eps = 1e-10 if dot_abs.dtype == torch.float64 else 1e-6
+  small = dot_abs >= 1.0 - eps
+  # Substitute 0.0 on the small-angle branch to avoid acos NaN/inf grad and /0.
+  theta = torch.acos(torch.where(small, 0.0, dot_abs))
+  sin_theta = torch.sin(theta)
+  if isinstance(t, torch.Tensor):
+    t = t.unsqueeze(-1)
+  one_minus_t = 1.0 - t
+  w0 = torch.where(
+      small, one_minus_t, torch.sin(one_minus_t * theta) / sin_theta
+  )
+  w1 = torch.where(small, t, torch.sin(t * theta) / sin_theta)
+  return torch.nn.functional.normalize(w0 * q0 + w1 * q1, dim=-1)
+
+
 def axis_angle_from_quat(
     quat: torch.Tensor, eps: float = 1.0e-6
 ) -> torch.Tensor:
@@ -170,7 +212,9 @@ def quat_error_magnitude(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
   return 2.0 * torch.acos(dot_abs)
 
 
-def quat_error_magnitude2(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+def quat_error_magnitude2(
+    q1: torch.Tensor, q2: torch.Tensor, eps: float = 0.0
+) -> torch.Tensor:
   """Compute the angular distance (in radians) between two quaternions.
 
   Equal to the norm of the box-minus (axis-angle) difference for unit
@@ -181,14 +225,51 @@ def quat_error_magnitude2(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
   Args:
     q1: (..., 4) quaternion [w, x, y, z].
     q2: (..., 4) quaternion [w, x, y, z].
+    eps: Optional non-negative smoothing floor (`sqrt(x^2 + eps)`) for
+      C^1-smooth gradients at `theta = 0` and antipodal `theta = pi`. Defaults
+      to `0.0`.
 
   Returns:
     (...,) angular distance in radians.
+
+  Raises:
+    ValueError: If `eps` is negative or NaN.
   """
+  if not (eps >= 0.0):
+    raise ValueError(f'eps must be non-negative, got {eps}.')
+  if eps > 0.0:
+    # Promote low-precision dtypes to float32 so small eps values (e.g. 1e-12)
+    # do not underflow to zero before sqrt.
+    out_dtype = torch.promote_types(q1.dtype, q2.dtype)
+    comp_dtype = (
+        out_dtype
+        if out_dtype in (torch.float32, torch.float64)
+        else torch.float32
+    )
+    quat_diff = quat_mul(q1.to(comp_dtype), quat_conjugate(q2.to(comp_dtype)))
+    xyz_norm = torch.sqrt((quat_diff[..., 1:] ** 2).sum(dim=-1) + eps)
+    w_abs = torch.sqrt(quat_diff[..., 0] ** 2 + eps)
+    return (torch.atan2(xyz_norm, w_abs) * 2.0).to(dtype=out_dtype)
   quat_diff = quat_mul(q1, quat_conjugate(q2))
   return 2.0 * torch.atan2(
       torch.linalg.norm(quat_diff[..., 1:], dim=-1),
       torch.abs(quat_diff[..., 0]),
+  )
+
+
+def yaw_from_quat(quat: torch.Tensor) -> torch.Tensor:
+  """Extract the scale-invariant world-Z heading yaw (in radians) from a quat.
+
+  Args:
+    quat: (..., 4) quaternion [w, x, y, z].
+
+  Returns:
+    (...,) heading yaw angle in radians in `[-pi, pi]`.
+  """
+  qw, qx, qy, qz = quat.unbind(dim=-1)
+  return torch.atan2(
+      2.0 * (qw * qz + qx * qy),
+      qw * qw + qx * qx - qy * qy - qz * qz,
   )
 
 
@@ -204,11 +285,7 @@ def yaw_quat(quat: torch.Tensor) -> torch.Tensor:
   Returns:
     (..., 4) unit quaternion containing only the yaw rotation.
   """
-  qw = quat[..., 0]
-  qx = quat[..., 1]
-  qy = quat[..., 2]
-  qz = quat[..., 3]
-  yaw = torch.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+  yaw = yaw_from_quat(quat)
   quat_yaw = torch.zeros_like(quat)
   quat_yaw[..., 3] = torch.sin(yaw / 2)
   quat_yaw[..., 0] = torch.cos(yaw / 2)

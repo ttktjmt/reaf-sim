@@ -452,6 +452,7 @@ class MultiAssetDeviceTest(absltest.TestCase):
       for i, s in enumerate(specs):
         ref = s.copy().compile()
         mid = mj.mesh(f"obj_asset/{i}/tetra").id
+        self.assertGreaterEqual(mj.mesh_graphadr[mid], 0)
         vadr = mj.mesh_vertadr[mid]
         vnum = mj.mesh_vertnum[mid]
         np.testing.assert_allclose(
@@ -532,12 +533,86 @@ class MultiAssetDeviceTest(absltest.TestCase):
     self.assertEqual(
         shared,
         {f"geom_{f}" for f in multi_asset_device._SHARED_GEOM_FIELDS}
-        | {"geom_bodyid", "geom_fluid"},
+        | {"geom_bodyid"},
     )
     self.assertEqual(
         batched,
         set(multi_asset_device._GEOM_FIELDS) | {"geom_dataid", "geom_matid"},
     )
+
+  def test_asset_index_measurement(self):
+    assets = [
+        multi_asset_device.MultiAsset(spec=_boxes_asset()),
+        multi_asset_device.MultiAsset(spec=_mesh_asset(0.04, (1, 0, 0, 1))),
+    ]
+    dev = multi_asset_device.MultiAssetDevice(
+        name="shape", body_name="obj", assets=assets, resample_on_reset=True
+    )
+    spec = dev.configure_spec(_scene())
+    sim = simulator_module.Simulator(
+        mj_spec=spec, nworld=8, impl=types.Impl.WARP, xpu_device="cpu"
+    )
+    dev.initialize(sim)
+
+    mspec = dev.substep_measurements_spec()
+    self.assertIn("shape/asset_index", mspec)
+    self.assertEqual(mspec["shape/asset_index"].shape, ())
+    self.assertEqual(mspec["shape/asset_index"].dtype, np.int64)
+
+    idx = dev.get_measurements(sim)["shape/asset_index"]
+    self.assertEqual(idx.shape, (8,))
+    self.assertEqual(idx.dtype, torch.int64)
+    self.assertEqual(set(idx.tolist()), {0, 1})
+
+    bid = sim.mj_model.body("obj").id
+    masses = [float(c.model.body_mass[1]) for c in dev._compiled]
+    expected_mass = torch.tensor(
+        [masses[i] for i in idx.tolist()], dtype=sim.model.body_mass.dtype
+    )
+    torch.testing.assert_close(sim.model.body_mass[:, bid], expected_mass)
+
+    mask = torch.tensor([True, False] * 4)
+    before = idx.clone()
+    dev.reset(sim, env_mask=mask)
+    after = dev.get_measurements(sim)["shape/asset_index"]
+    torch.testing.assert_close(after[~mask], before[~mask])
+    expected_after = torch.tensor(
+        [masses[i] for i in after.tolist()], dtype=sim.model.body_mass.dtype
+    )
+    torch.testing.assert_close(sim.model.body_mass[:, bid], expected_after)
+
+  def test_collision_mesh_builds_convex_hull_and_respects_maxhullvert(self):
+    asset_spec = mujoco.MjSpec.from_string("""<mujoco model="ball">
+  <asset>
+    <mesh name="visual" builtin="sphere" params="1" scale="0.05 0.05 0.05"/>
+    <mesh name="collision" builtin="sphere" params="1" scale="0.05 0.05 0.05"/>
+  </asset>
+  <default>
+    <mesh maxhullvert="16"/>
+    <default class="ball">
+      <default class="visual_ball">
+        <geom type="mesh" group="2" density="200" contype="0" conaffinity="0"/>
+      </default>
+      <default class="collision_ball">
+        <geom type="mesh" group="3" mass="0" density="0"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <body childclass="ball">
+      <geom class="visual_ball" mesh="visual"/>
+      <geom class="collision_ball" mesh="collision"/>
+    </body>
+  </worldbody>
+</mujoco>""")
+    mj = _build(
+        _scene(), [multi_asset_device.MultiAsset(spec=asset_spec)], nworld=1
+    ).mj_model
+    col_mid = mj.mesh("obj_asset/0/collision").id
+    vis_mid = mj.mesh("obj_asset/0/visual").id
+    self.assertGreaterEqual(mj.mesh_graphadr[col_mid], 0)
+    self.assertLessEqual(int(mj.mesh_graph[mj.mesh_graphadr[col_mid]]), 16)
+    self.assertEqual(mj.mesh_graphadr[vis_mid], -1)
 
 
 if __name__ == "__main__":

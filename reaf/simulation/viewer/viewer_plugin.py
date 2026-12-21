@@ -26,9 +26,9 @@ from mujoco.studio import messages
 from mujoco.studio import plugin
 from mujoco.studio import sim
 import numpy as np
+import optree
 from reaf.simulation.viewer import line_plots
 from reaf.simulation.viewer import messages as reaf_messages
-import tree
 
 from mujoco.studio.dear_imgui import dear_imgui as imgui  # isort: skip
 from mujoco.studio.implot import implot  # isort: skip
@@ -168,9 +168,12 @@ def _flatten_reward_tree(reward_tree: Any) -> list[tuple[str, Any]]:
   Args:
     reward_tree: A reward or reward spec, as a leaf or nested dicts of leaves.
   """
+  paths, leaves, _ = optree.tree_flatten_with_path(
+      reward_tree, none_is_leaf=True
+  )
   return [
       ('/'.join(str(key) for key in key_path), leaf)
-      for key_path, leaf in tree.flatten_with_path(reward_tree)
+      for key_path, leaf in zip(paths, leaves)
   ]
 
 
@@ -294,6 +297,14 @@ class ReafViewerPlugin(plugin.ViewerPlugin):
       self.reward_plot.add_points(
           x=self.n_steps - 1, y=_reward_values(timestep.reward)
       )
+
+  @messages.handler
+  def on_world_changed(self, event: reaf_messages.WorldChangedEvent) -> None:
+    """Refreshes active-world observations and resets per-world plot state."""
+    self._timestep = event.timestep
+    self.n_steps = 0
+    if self.reward_plot is not None:
+      self.reward_plot.clear()
 
   @messages.handler
   def on_update(self, _: messages.UpdateEvent) -> None:

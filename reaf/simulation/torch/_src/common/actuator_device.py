@@ -15,6 +15,7 @@
 """Entities for actuated robots."""
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
 from typing import override
 
@@ -36,6 +37,7 @@ class ActuatorDevice(device.Device):
       *,
       targets: list[str],
       measurements: list[str] | None = None,
+      privileged_measurements: Sequence[str] = (),
       home_ctrl: torch.Tensor | list[float] | None = None,
   ):
     """Initialize runtime control logic.
@@ -45,10 +47,14 @@ class ActuatorDevice(device.Device):
       xpu_device: Torch device.
       targets: List of actuator names in the compiled MjModel.
       measurements: Which measurements to expose. Options: "joint_pos",
-        "joint_vel", "joint_range", "actuator_force", "tendon_length",
-        "tendon_velocity", "ctrl". Default: [].
+        "joint_vel", "joint_range", "actuator_force", "actuator_length",
+        "actuator_velocity", "act", "tendon_length", "tendon_velocity", "ctrl",
+        "home_ctrl". Default: [].
+      privileged_measurements: Measurement names to copy under
+        `privileged/<name>/<field>` before substep processors run.
       home_ctrl: Default home control values.
     """
+    super().__init__(privileged_measurements=privileged_measurements)
     self._name = name
     self._xpu_device = xpu_device
     self._target_names = targets
@@ -68,11 +74,19 @@ class ActuatorDevice(device.Device):
     self._joint_qpos_ids: torch.Tensor | None = None
     self._joint_qvel_ids: torch.Tensor | None = None
     self._ctrl_ids: torch.Tensor | None = None
+    self._act_ids: torch.Tensor | None = None
     self._out_ids: torch.Tensor | None = None
     self._tendon_ids: torch.Tensor | None = None
     self._joints: list[Any] = []
     self._bound_model = None
     self._empty_joint_range: torch.Tensor | None = None
+    self._act_setpoint_ids: torch.Tensor | None = None
+    self._act_setpoint_local_ctrl_ids: torch.Tensor | None = None
+    self._act_setpoint_ctrl_ids: torch.Tensor | None = None
+    self._act_setpoint_act_obj_ids: torch.Tensor | None = None
+    self._act_setpoint_ctrllimited: torch.Tensor | None = None
+    self._act_setpoint_actlimited: torch.Tensor | None = None
+    self._act_zero_ids: torch.Tensor | None = None
 
   @property
   @override
@@ -96,6 +110,7 @@ class ActuatorDevice(device.Device):
   @override
   def initialize(self, simulator: simulator_module.Simulator) -> None:
     """Resolve joint, actuator, and tendon indices."""
+    self._model = simulator.model
     self._data = simulator.data
     mj_model = simulator.mj_model
     mj_spec = simulator.mj_spec
@@ -103,21 +118,73 @@ class ActuatorDevice(device.Device):
     joint_qpos_ids = []
     joint_qvel_ids = []
     ctrl_ids = []
+    act_ids = []
     out_ids = []
     tendon_ids = []
+    act_setpoint_ids = []
+    act_setpoint_local_ctrl_ids = []
+    act_setpoint_ctrl_ids = []
+    act_setpoint_act_obj_ids = []
+    act_setpoint_ctrllimited = []
+    act_setpoint_actlimited = []
+    act_zero_ids = []
     self._joints = []
+    clamp_ctrl_enabled = not bool(
+        int(mj_model.opt.disableflags)
+        & int(mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
+    )
 
     for target_name in self._target_names:
       act = mj_model.actuator(target_name)
+      local_ctrl_start = len(ctrl_ids)
       # Map actuator control and output spans (e.g. multi-input <dcmotor>).
       ctrl_adr = int(mj_model.actuator_ctrladr[act.id])
-      ctrl_ids.extend(
-          range(ctrl_adr, ctrl_adr + int(mj_model.actuator_ctrlnum[act.id]))
-      )
+      ctrl_num = int(mj_model.actuator_ctrlnum[act.id])
+      ctrl_ids.extend(range(ctrl_adr, ctrl_adr + ctrl_num))
       out_adr = int(mj_model.actuator_outadr[act.id])
       out_ids.extend(
           range(out_adr, out_adr + int(mj_model.actuator_outnum[act.id]))
       )
+
+      # Precompute activation slots to set (setpoint) or zero in reset_act.
+      act_adr = int(mj_model.actuator_actadr[act.id])
+      act_num = int(mj_model.actuator_actnum[act.id])
+      if act_adr >= 0 and act_num > 0:
+        act_ids.extend(range(act_adr, act_adr + act_num))
+        dyntype = mujoco.mjtDyn(mj_model.actuator_dyntype[act.id])
+        setpoint_slot = -1
+        if ctrl_num > 0:
+          if dyntype in (
+              mujoco.mjtDyn.mjDYN_FILTER,
+              mujoco.mjtDyn.mjDYN_FILTEREXACT,
+          ):
+            setpoint_slot = act_adr + act_num - 1
+          elif (
+              dyntype == mujoco.mjtDyn.mjDYN_PID
+              and mj_model.actuator_dynprm[act.id, 1] > 0.0
+          ):
+            setpoint_slot = act_adr
+          elif (
+              dyntype == mujoco.mjtDyn.mjDYN_DCMOTOR
+              and mj_model.actuator_dynprm[act.id, 7] > 0.0
+          ):
+            setpoint_slot = act_adr
+        for slot in range(act_adr, act_adr + act_num):
+          if slot == setpoint_slot:
+            act_setpoint_ids.append(slot)
+            act_setpoint_local_ctrl_ids.append(local_ctrl_start)
+            act_setpoint_ctrl_ids.append(ctrl_adr)
+            act_setpoint_act_obj_ids.append(act.id)
+            act_setpoint_ctrllimited.append(
+                clamp_ctrl_enabled
+                and bool(mj_model.actuator_ctrllimited[ctrl_adr])
+            )
+            act_setpoint_actlimited.append(
+                dyntype != mujoco.mjtDyn.mjDYN_DCMOTOR
+                and bool(mj_model.actuator_actlimited[act.id])
+            )
+          else:
+            act_zero_ids.append(slot)
 
       trntype = mujoco.mjtTrn(mj_model.actuator_trntype[act.id])
       if trntype in (
@@ -151,6 +218,9 @@ class ActuatorDevice(device.Device):
           f" resolved control width ({len(ctrl_ids)},) for targets"
           f" {self._target_names}."
       )
+    self._act_ids = torch.tensor(
+        act_ids, dtype=torch.long, device=self._xpu_device
+    )
     self._out_ids = torch.tensor(
         out_ids, dtype=torch.long, device=self._xpu_device
     )
@@ -167,6 +237,42 @@ class ActuatorDevice(device.Device):
       self._empty_joint_range = torch.empty(
           (simulator.nworld, 0, 2), dtype=torch.float32, device=self._xpu_device
       )
+    self._act_setpoint_ids = None
+    self._act_setpoint_local_ctrl_ids = None
+    self._act_setpoint_ctrl_ids = None
+    self._act_setpoint_act_obj_ids = None
+    self._act_setpoint_ctrllimited = None
+    self._act_setpoint_actlimited = None
+    if act_setpoint_ids:
+      self._act_setpoint_ids = torch.tensor(
+          act_setpoint_ids, dtype=torch.long, device=self._xpu_device
+      )
+      self._act_setpoint_local_ctrl_ids = torch.tensor(
+          act_setpoint_local_ctrl_ids, dtype=torch.long, device=self._xpu_device
+      )
+      self._act_setpoint_ctrl_ids = torch.tensor(
+          act_setpoint_ctrl_ids, dtype=torch.long, device=self._xpu_device
+      )
+      self._act_setpoint_act_obj_ids = torch.tensor(
+          act_setpoint_act_obj_ids, dtype=torch.long, device=self._xpu_device
+      )
+      if any(act_setpoint_ctrllimited):
+        self._act_setpoint_ctrllimited = torch.tensor(
+            act_setpoint_ctrllimited, dtype=torch.bool, device=self._xpu_device
+        )
+        # Trigger lazy tiling before CUDA graph capture.
+        _ = simulator.model.actuator_ctrlrange
+      if any(act_setpoint_actlimited):
+        self._act_setpoint_actlimited = torch.tensor(
+            act_setpoint_actlimited, dtype=torch.bool, device=self._xpu_device
+        )
+        # Trigger lazy tiling before CUDA graph capture.
+        _ = simulator.model.actuator_actrange
+    self._act_zero_ids = (
+        torch.tensor(act_zero_ids, dtype=torch.long, device=self._xpu_device)
+        if act_zero_ids
+        else None
+    )
 
   @override
   def reset(
@@ -192,6 +298,7 @@ class ActuatorDevice(device.Device):
   def substep_measurements_spec(self) -> Mapping[str, specs.Array]:
     if (
         self._ctrl_ids is None
+        or self._act_ids is None
         or self._out_ids is None
         or self._joint_qpos_ids is None
         or self._joint_qvel_ids is None
@@ -206,8 +313,10 @@ class ActuatorDevice(device.Device):
       # Use resolved control/output widths for multi-input/output actuators.
       if m in ("ctrl", "home_ctrl"):
         shape = (self._ctrl_ids.numel(),)
-      elif m == "actuator_force":
+      elif m in ("actuator_force", "actuator_length", "actuator_velocity"):
         shape = (self._out_ids.numel(),)
+      elif m == "act":
+        shape = (self._act_ids.numel(),)
       elif m == "joint_pos":
         shape = (self._joint_qpos_ids.numel(),)
       elif m == "joint_vel":
@@ -246,6 +355,12 @@ class ActuatorDevice(device.Device):
         return data.qvel[:, self._joint_qvel_ids]
       elif m == "actuator_force":
         return data.actuator_force[:, self._out_ids]
+      elif m == "actuator_length":
+        return data.actuator_length[:, self._out_ids]
+      elif m == "actuator_velocity":
+        return data.actuator_velocity[:, self._out_ids]
+      elif m == "act":
+        return data.act[:, self._act_ids]
       elif m == "tendon_length":
         return data.ten_length[:, self._tendon_ids]
       elif m == "tendon_velocity":
@@ -273,4 +388,58 @@ class ActuatorDevice(device.Device):
       curr = self._data.ctrl[:, self._ctrl_ids]
       self._data.ctrl[:, self._ctrl_ids] = torch.where(
           env_mask.unsqueeze(1), ctrl, curr
+      )
+
+  def reset_act(
+      self, env_mask: torch.Tensor | None, ctrl: torch.Tensor
+  ) -> None:
+    """Reset stateful activations from ctrl (seed setpoints, zero internals)."""
+    if self._act_setpoint_ids is not None:
+      setpoint_ctrl = ctrl[..., self._act_setpoint_local_ctrl_ids].to(
+          dtype=self._data.act.dtype
+      )
+      if self._act_setpoint_ctrllimited is not None:
+        ctrlrange = self._model.actuator_ctrlrange[
+            :, self._act_setpoint_ctrl_ids
+        ]
+        clamped = torch.clamp(
+            setpoint_ctrl, ctrlrange[..., 0], ctrlrange[..., 1]
+        )
+        setpoint_ctrl = torch.where(
+            self._act_setpoint_ctrllimited, clamped, setpoint_ctrl
+        )
+      if self._act_setpoint_actlimited is not None:
+        actrange = self._model.actuator_actrange[
+            :, self._act_setpoint_act_obj_ids
+        ]
+        clamped = torch.clamp(setpoint_ctrl, actrange[..., 0], actrange[..., 1])
+        setpoint_ctrl = torch.where(
+            self._act_setpoint_actlimited, clamped, setpoint_ctrl
+        )
+      if env_mask is None:
+        self._data.act[:, self._act_setpoint_ids] = setpoint_ctrl
+      else:
+        curr_act = self._data.act[:, self._act_setpoint_ids]
+        self._data.act[:, self._act_setpoint_ids] = torch.where(
+            env_mask.unsqueeze(1), setpoint_ctrl, curr_act
+        )
+
+    if self._act_zero_ids is not None:
+      if env_mask is None:
+        self._data.act[:, self._act_zero_ids] = 0.0
+      else:
+        curr_zero = self._data.act[:, self._act_zero_ids]
+        self._data.act[:, self._act_zero_ids] = torch.where(
+            env_mask.unsqueeze(1), 0.0, curr_zero
+        )
+
+  def set_act(self, env_mask: torch.Tensor | None, act: torch.Tensor) -> None:
+    """Set actuator activation state for specified environments."""
+    act = act.to(dtype=self._data.act.dtype)
+    if env_mask is None:
+      self._data.act[:, self._act_ids] = act
+    else:
+      curr = self._data.act[:, self._act_ids]
+      self._data.act[:, self._act_ids] = torch.where(
+          env_mask.unsqueeze(1), act, curr
       )

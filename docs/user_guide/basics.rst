@@ -75,6 +75,16 @@ All environments implement a standard ``dm_env.Environment`` interface and confo
     action_spec = env.action_spec()
     timestep_spec = env.timestep_spec()
 
+Stepping semantics
+^^^^^^^^^^^^^^^^^^
+
+``env.step(action)`` follows the `MuJoCo stepping convention
+<https://mujoco.readthedocs.io/en/stable/computation/index.html#consistency-in-mjdata>`_: each substep runs forward
+dynamics and then integrates state. After ``env.step()``, integrated state (``qpos``, ``qvel``, ``act``, ``time``) is
+one physics substep ahead of derived quantities (e.g., ``xpos``, ``sensordata``, forces, camera renders) and the
+measurements read from them. After ``env.reset()``, ``sim.forward()`` runs before reading measurements, so ``FIRST``
+observations match the reset state.
+
 Batching Conventions
 --------------------
 
@@ -120,3 +130,17 @@ language.
     )
 
     env = flat_scene.build_env(config)
+
+Differentiability
+-----------------
+
+By default, :meth:`~reaf.simulation.torch.Environment.step` and resets run under ``torch.no_grad()``. Passing
+``enable_grad=True`` to :class:`~reaf.simulation.torch.Environment` (or
+:class:`~reaf.simulation.torch.flat_scene.Environment`) preserves PyTorch autograd graphs across ``step()`` and partial
+resets:
+
+- **Differentiable:** :class:`~reaf.simulation.torch.TaskLayer` components (command processors, feature producers,
+  rewards, discounts, observation adapters) and custom differentiable :class:`~reaf.simulation.torch.DeviceLayer`
+  implementations (e.g., learned world models).
+- **Not supported:** Differentiating through :class:`~reaf.simulation.torch.Simulator` is not currently supported.
+  Full resets (``env_mask=None``), metrics, termination checks, and loggers also remain under ``torch.no_grad()``.

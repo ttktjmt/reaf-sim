@@ -14,7 +14,10 @@
 
 """Tests for model_randomization utilities."""
 
+import functools
+
 from absl.testing import absltest
+from absl.testing import parameterized
 import mujoco
 import mujoco_warp as mjw
 from reaf.simulation.torch._src.common import model_randomization
@@ -49,6 +52,8 @@ XML = """
   </worldbody>
   <actuator>
     <general name="test_actuator" joint="joint1" biastype="affine" gainprm="10" biasprm="0 -10 0.1"/>
+    <pid name="test_pid" joint="joint2" kp="20" kv="2" ki="3"/>
+    <pid name="pid_slew_no_ki" joint="joint2" kp="20" kv="2" slewmax="5"/>
   </actuator>
 </mujoco>
 """
@@ -57,7 +62,7 @@ XML = """
 _DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-class RandomizeFieldTest(absltest.TestCase):
+class RandomizeFieldTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -240,26 +245,87 @@ class RandomizeFieldTest(absltest.TestCase):
       # aabb index 1 (half-size) should match size
       torch.testing.assert_close(new_aabb[:, geom_id, 1], s)
 
-  def test_randomize_single_body_mass_scales_inertia(self):
-    """Test that randomizing body_mass on a single body scales body_inertia."""
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="omitted_uses_defaults",
+          use_default_post_processors=None,
+          use_custom=False,
+          expected_inertia_scale=2.0,
+          expected_defaults=("body_mass", "body_inertia"),
+      ),
+      dict(
+          testcase_name="default_post_processors",
+          use_default_post_processors=True,
+          use_custom=False,
+          expected_inertia_scale=2.0,
+          expected_defaults=("body_mass", "body_inertia"),
+      ),
+      dict(
+          testcase_name="disable_default_post_processors",
+          use_default_post_processors=False,
+          use_custom=False,
+          expected_inertia_scale=1.0,
+          expected_defaults=("body_mass",),
+      ),
+      dict(
+          testcase_name="custom_overrides_defaults",
+          use_default_post_processors=True,
+          use_custom=True,
+          expected_inertia_scale=1.0,
+          expected_defaults=("body_mass",),
+      ),
+      dict(
+          testcase_name="custom_with_defaults_disabled",
+          use_default_post_processors=False,
+          use_custom=True,
+          expected_inertia_scale=1.0,
+          expected_defaults=("body_mass",),
+      ),
+  )
+  def test_randomize_body_mass_post_processors(
+      self,
+      use_default_post_processors: bool | None,
+      use_custom: bool,
+      expected_inertia_scale: float,
+      expected_defaults: tuple[str, ...],
+  ):
+    """Test default and custom post-processor handling on body_mass."""
+    called = []
+
+    def custom_fn(model, spec, bound, env_mask, current, result):
+      del model, spec, bound, env_mask, current, result
+      called.append(True)
+
     box1_id = self.mj_model.body("box1").id
     orig_mass = self.model.body_mass[:, box1_id].clone()
     orig_inertia = self.model.body_inertia[:, box1_id].clone()
 
-    model_randomization.randomize_field(
+    randomize = functools.partial(
+        model_randomization.randomize_field,
         self.model,  # pyrefly: ignore[bad-argument-type]
         self.spec,
         self.device,
         field="body_mass",
         pattern="box1",
         noise=noise.Noise(dist=noise.Uniform(low=2.0, high=2.0), op="scale"),
+        custom_post_processors=custom_fn if use_custom else None,
     )
+    # Omit the flag when None to exercise the default parameter value directly.
+    if use_default_post_processors is None:
+      randomize()
+    else:
+      randomize(use_default_post_processors=use_default_post_processors)
+    self.assertEqual(
+        self.model.pending_set_const, torch_wrapper.SetConstLevel.FULL
+    )
+    self.assertCountEqual(self.model._defaults.keys(), expected_defaults)
+    self.assertLen(called, int(use_custom))
     torch.testing.assert_close(
         self.model.body_mass[:, box1_id], orig_mass * 2.0
     )
     torch.testing.assert_close(
         self.model.body_inertia[:, box1_id],
-        orig_inertia * 2.0,
+        orig_inertia * expected_inertia_scale,
         rtol=1e-5,
         atol=1e-5,
     )
@@ -455,6 +521,105 @@ class RandomizeFieldTest(absltest.TestCase):
             original_biasprm[:, actuator_id, 2],
             new_biasprm[:, actuator_id, 2],
         )
+    )
+
+  def test_randomize_pid_actuator_gains(self):
+    """Test randomizing kp, kd, and ki on a <pid> actuator."""
+    pid_id = self.mj_model.actuator("test_pid").id
+    orig_gain = self.model.actuator_gainprm[:, pid_id, 0].clone()
+    orig_bias = self.model.actuator_biasprm[:, pid_id, 1:3].clone()
+
+    # Randomize kp and kd only: ki (gainprm[0]) remains unchanged.
+    model_randomization.randomize_actuator_gains(
+        self.model,  # pyrefly: ignore[bad-argument-type]
+        self.spec,
+        self.device,
+        pattern="test_pid",
+        kp_noise=noise.Noise(dist=noise.Uniform(low=1.5, high=1.5), op="scale"),
+        kd_noise=noise.Noise(dist=noise.Uniform(low=2.0, high=2.0), op="scale"),
+    )
+    torch.testing.assert_close(
+        self.model.actuator_biasprm[:, pid_id, 1], orig_bias[:, 0] * 1.5
+    )
+    torch.testing.assert_close(
+        self.model.actuator_biasprm[:, pid_id, 2], orig_bias[:, 1] * 2.0
+    )
+    torch.testing.assert_close(
+        self.model.actuator_gainprm[:, pid_id, 0], orig_gain
+    )
+
+    # Randomize ki (gainprm[0]), and reject ki_noise on non-PID actuators.
+    model_randomization.randomize_actuator_gains(
+        self.model,  # pyrefly: ignore[bad-argument-type]
+        self.spec,
+        self.device,
+        pattern="test_pid",
+        ki_noise=noise.Noise(dist=noise.Uniform(low=0.5, high=0.5), op="scale"),
+    )
+    torch.testing.assert_close(
+        self.model.actuator_gainprm[:, pid_id, 0], orig_gain * 0.5
+    )
+    with self.assertRaisesRegex(
+        ValueError, "ki_noise is only supported for PID actuators"
+    ):
+      model_randomization.randomize_actuator_gains(
+          self.model,  # pyrefly: ignore[bad-argument-type]
+          self.spec,
+          self.device,
+          pattern="test_actuator",
+          ki_noise=noise.Noise(
+              dist=noise.Uniform(low=0.5, high=1.5), op="scale"
+          ),
+      )
+    with self.assertRaisesRegex(ValueError, "compiled with ki > 0"):
+      model_randomization.randomize_actuator_gains(
+          self.model,  # pyrefly: ignore[bad-argument-type]
+          self.spec,
+          self.device,
+          pattern="pid_slew_no_ki",
+          ki_noise=noise.Noise(dist=noise.Uniform(low=0.5, high=1.5), op="add"),
+      )
+
+  def test_randomize_mixed_actuator_gains_sync_free(self):
+    """Test mixed PID/non-PID gain randomization and CUDA sync-free execution."""
+    act_id = self.mj_model.actuator("test_actuator").id
+    pid_id = self.mj_model.actuator("test_pid").id
+    orig_act_kp = self.model.actuator_gainprm[:, act_id, 0].clone()
+    orig_pid_kp = -self.model.actuator_biasprm[:, pid_id, 1].clone()
+    orig_pid_ki = self.model.actuator_gainprm[:, pid_id, 0].clone()
+
+    # Warm up bind_pattern cache before enabling CUDA sync checks.
+    self.model.bind_pattern(self.spec, mujoco.mjtObj.mjOBJ_ACTUATOR, "test_.*")
+
+    prev_mode = None
+    if self.device.type == "cuda":
+      prev_mode = torch.cuda.get_sync_debug_mode()
+      self.addCleanup(torch.cuda.set_sync_debug_mode, prev_mode)
+      torch.cuda.set_sync_debug_mode("error")
+
+    # Mixed pattern updates kp on both while leaving PID ki unchanged.
+    model_randomization.randomize_actuator_gains(
+        self.model,  # pyrefly: ignore[bad-argument-type]
+        self.spec,
+        self.device,
+        pattern="test_.*",
+        kp_noise=noise.Noise(dist=noise.Uniform(low=2.0, high=2.0), op="scale"),
+    )
+
+    if prev_mode is not None:
+      torch.cuda.set_sync_debug_mode(prev_mode)
+
+    torch.testing.assert_close(
+        self.model.actuator_gainprm[:, act_id, 0], orig_act_kp * 2.0
+    )
+    torch.testing.assert_close(
+        self.model.actuator_biasprm[:, act_id, 1], -orig_act_kp * 2.0
+    )
+    torch.testing.assert_close(
+        self.model.actuator_biasprm[:, pid_id, 1], -orig_pid_kp * 2.0
+    )
+    torch.testing.assert_close(
+        self.model.actuator_gainprm[:, pid_id, 0], orig_pid_ki
     )
 
 

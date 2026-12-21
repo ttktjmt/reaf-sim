@@ -35,7 +35,6 @@ from reaf.simulation.torch.viewer._src import sim_backend
 from reaf.simulation.viewer import sim_plugin
 from reaf.simulation.viewer import viewer_plugin
 import torch
-import tree
 
 _module_logger = logging.getLogger(__name__)
 
@@ -44,7 +43,7 @@ class _ZeroActionPolicy(gdmr_policy.Policy[gdmr_types.PolicyDataType]):
   """An agent that always returns a zero action."""
 
   def __init__(self, action_spec, xpu_device: str = 'cuda:0'):
-    self._action = tree.map_structure(
+    self._action = gdmr_types.tree_map(
         lambda a: torch.zeros(
             a.shape,
             dtype=types.NUMPY_TO_TORCH_DTYPE[a.dtype],
@@ -79,6 +78,7 @@ def launch(
     initial_instruction: str | None = None,
     plugins: Iterable[plugin.Plugin] | None = None,
     hot_reload: str = '',
+    shown_nsim: int | None = None,
 ) -> None:
   """Launches a viewer for a reaf-sim environment.
 
@@ -103,6 +103,8 @@ def launch(
     hot_reload: What is reloaded when modified. Options are '', 'plugins',
       'all', 'Plugin1,Plugin2,...'. Default is '', meaning nothing. See
       ``mujoco.studio.hot_reload``.
+    shown_nsim: Optional initial number of worlds to show in the Studio batch
+      viewer. If ``None``, Studio uses its default.
   """
   if simulator is None:
     if isinstance(environment, environment_module.Environment):
@@ -121,6 +123,7 @@ def launch(
 
   # Compile model/data from the simulator.
   mj_spec = simulator.mj_spec
+  mj_spec.compiler.passthrough |= mujoco.mjtPassthrough.mjPASSTHROUGH_TEXTURES
   model = mj_spec.compile()
   data = mujoco.MjData(model)
 
@@ -137,6 +140,7 @@ def launch(
       backend=torch_sim_backend,
       step_duration=step_duration,
       auto_reset=auto_reset,
+      shown_nsim=shown_nsim,
   )
   reaf_viewer_plugin = viewer_plugin.ReafViewerPlugin(
       reward_legends=viewer_plugin.reward_spec_legends(

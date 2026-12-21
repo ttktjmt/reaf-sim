@@ -32,7 +32,6 @@ from reaf.simulation.torch._src.core import simulator as simulator_module
 from reaf.simulation.torch._src.core import substep_commands_processor as substeps_cmd_module
 from reaf.simulation.torch._src.core import substep_measurements_processor as substep_meas_module
 import torch
-import tree
 
 _DEVICE_MEASUREMENT_METHODS = (
     "on_substep",
@@ -76,6 +75,7 @@ class DeviceLayer:
     self._devices = devices
     self._substep_commands_processors = substep_commands_processors
     self._substep_measurements_processors = substep_measurements_processors
+    self._privileged_measurements: tuple[str, ...] = ()
 
     # Compute the number of substeps for the simulation.
     if len(self.sim.model.opt.timestep.unique()) > 1:
@@ -117,9 +117,9 @@ class DeviceLayer:
         self._substep_commands_processors,
         self._substep_measurements_processors,
     ):
-      processor.initialize(self.sim)
       processor_id = id(processor)
       if processor_id not in unique_ids:
+        processor.initialize(self.sim)
         unique_ids.add(processor_id)
         self._resettable_processors.append(processor)
 
@@ -176,6 +176,24 @@ class DeviceLayer:
         updated_spec[key] = spec.replace(shape=(self._nworld,) + spec.shape)
       measurements_spec.update(updated_spec)
 
+    # Preserve clean pre-processor readings declared by devices under
+    # `privileged/<key>`.
+    self._privileged_measurements = tuple(
+        dict.fromkeys(
+            key
+            for dev in self._devices
+            for key in dev.privileged_measurements_keys()
+        )
+    )
+    for key in self._privileged_measurements:
+      if key not in measurements_spec:
+        raise ValueError(
+            f"Privileged measurement {key!r} is not produced by any device."
+        )
+      priv_key = f"privileged/{key}"
+      measurements_spec[priv_key] = measurements_spec[key]
+      self._expected_ndim[priv_key] = self._expected_ndim[key]
+
     for processor in self._substep_measurements_processors:
       available_keys = measurements_spec.keys()
       consumed_keys = processor.consumed_substep_measurements_keys()
@@ -185,7 +203,7 @@ class DeviceLayer:
         )
       for key in consumed_keys:
         del measurements_spec[key]
-      updated_spec = tree.map_structure(
+      updated_spec = gdmr_types.tree_map(
           lambda spec: spec.replace(shape=(self._nworld,) + spec.shape),
           processor.produced_substep_measurements_spec(),
       )
@@ -202,7 +220,7 @@ class DeviceLayer:
     commands_spec = {}
     for dev in self._devices:
       original_spec = dev.substep_commands_spec()
-      updated_spec = tree.map_structure(
+      updated_spec = gdmr_types.tree_map(
           lambda spec: spec.replace(shape=(self._nworld,) + spec.shape),
           original_spec,
       )
@@ -217,7 +235,7 @@ class DeviceLayer:
         )
       for key in produced_keys:
         del commands_spec[key]
-      updated_spec = tree.map_structure(
+      updated_spec = gdmr_types.tree_map(
           lambda spec: spec.replace(shape=(self._nworld,) + spec.shape),
           processor.consumed_substep_commands_spec(),
       )
@@ -262,6 +280,7 @@ class DeviceLayer:
       else:
         dev.on_begin_stepping(self.sim, env_mask)
         measurements.update(dev.get_measurements(self.sim))
+    self._snapshot_privileged(measurements)
 
     for processor in self._substep_measurements_processors:
       if id(processor) in self._legacy_processor_ids:
@@ -309,6 +328,7 @@ class DeviceLayer:
         measurements.update(dev.get_substep_measurements(self.sim))
       else:
         measurements.update(dev.get_measurements(self.sim))
+    self._snapshot_privileged(measurements)
 
     for processor in self._substep_measurements_processors:
       if id(processor) in self._legacy_processor_ids:
@@ -393,6 +413,7 @@ class DeviceLayer:
         if is_last_substep:
           dev.on_step(self.sim)
         measurements.update(dev.get_measurements(self.sim))
+    self._snapshot_privileged(measurements)
 
     for processor in self._substep_measurements_processors:
       if id(processor) in self._legacy_processor_ids:
@@ -400,6 +421,11 @@ class DeviceLayer:
       else:
         processor.on_substep(self.sim, measurements)
         processor.process_measurements(self.sim, measurements)
+
+  def _snapshot_privileged(self, measurements: dict[str, torch.Tensor]) -> None:
+    """Preserves raw pre-processor readings under `privileged/<key>`."""
+    for key in self._privileged_measurements:
+      measurements[f"privileged/{key}"] = measurements[key]
 
   def _commit_output_buffers(
       self,

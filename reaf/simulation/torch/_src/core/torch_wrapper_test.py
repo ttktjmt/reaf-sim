@@ -81,7 +81,7 @@ _ESSENTIAL_MODEL_FIELDS = {
     "dof_frictionloss", "dof_armature", "dof_damping", "dof_dampingpoly",
     "dof_invweight0", "geom_type", "geom_contype", "geom_conaffinity",
     "geom_condim", "geom_bodyid", "geom_dataid", "geom_group", "geom_matid",
-    "geom_priority", "geom_solmix", "geom_solref", "geom_solimp",
+    "geom_priority", "geom_solref", "geom_solimp",
     "geom_size", "geom_aabb", "geom_rbound", "geom_pos", "geom_quat",
     "geom_friction", "geom_margin", "geom_gap", "geom_fluid", "geom_rgba",
     "site_type", "site_bodyid", "site_size", "site_pos", "site_quat",
@@ -181,6 +181,29 @@ class TorchTensorTest(absltest.TestCase):
     np_array = np.random.randn(10, 10)
     torch_tensor = torch_wrapper.TorchTensor(np_array)
     torch.testing.assert_close(torch_tensor._tensor, torch.from_numpy(np_array))
+
+  def test_scalar_warp_array_view_is_zero_copy_and_writable(self):
+    # TODO(reaf-sim): Test flg_gravcomp directly through TorchWrapper once it
+    # lands on mjw.Model.
+    with wp.ScopedDevice(self.device):
+      wp_arr = wp.array([0], dtype=wp.int32)
+    view_shape = torch_wrapper._get_view_shape(
+        torch_wrapper.MjObjType.MJW_MODEL,
+        "nq",
+        wp_arr,
+        add_batch_dim=False,
+        nworld=self.nworld,
+    )
+    self.assertEqual(view_shape, ())
+    t = torch_wrapper.TorchTensor(wp_arr, view_shape=view_shape)
+    self.assertEqual(t.shape, ())
+    self.assertEqual(t.data_ptr(), wp_arr.ptr)
+
+    t[...] = 1
+    self.assertEqual(wp_arr.numpy()[0], 1)
+
+    wp_arr.zero_()
+    self.assertEqual(t.item(), 0)
 
 
 class TorchTensorCPUTest(absltest.TestCase):
@@ -1443,6 +1466,58 @@ class BindTest(parameterized.TestCase):
     ):
       _ = dw.bind(mw, spec.geoms).act
 
+  @parameterized.parameters(types.Impl.CPP, types.Impl.WARP)
+  def test_pid_actuators_bind(self, backend: types.Impl):
+    """Multi-input <pid> actuators bind across both CPP and WARP backends."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <joint name="j0" type="hinge"/>
+          <geom size="0.1"/>
+        </body>
+        <body>
+          <joint name="j1" type="hinge"/>
+          <geom size="0.1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="a0" joint="j0" ctrlrange="-1 1"/>
+        <pid name="a1" joint="j1" kp="10" kv="2" ki="1" input="pos vel ff"
+             ctrlrange="-2 2" velrange="-5 5" ffrange="-10 10"/>
+      </actuator>
+    </mujoco>
+    """
+    spec = mujoco.MjSpec.from_string(xml)
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    d.ctrl[:] = [1.0, 2.0, 3.0, 4.0]
+    d.qpos[:] = [0.1, -0.2]
+    d.qvel[:] = [0.4, -0.5]
+    mujoco.mj_forward(m, d)
+
+    mw = wrap_model(backend, m, nworld=1)
+    dw = wrap_data(backend, m, d, nworld=1)
+    bound_d = dw.bind(mw, spec.actuators[1])
+    bound_m = mw.bind(spec.actuators[1])
+
+    np.testing.assert_allclose(bound_d.ctrl.cpu().numpy()[0], d.ctrl[1:4])
+    np.testing.assert_allclose(
+        bound_d.force.cpu().numpy()[0], d.actuator_force[1], rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        bound_m.ctrlrange.cpu().numpy()[0], m.actuator_ctrlrange[1:4]
+    )
+    bound_d.set(
+        "ctrl",
+        torch.tensor(
+            [[11.0, 22.0, 33.0]], dtype=dw.ctrl.dtype, device=dw.ctrl.device
+        ),
+    )
+    np.testing.assert_allclose(
+        dw.ctrl[0, 1:4].cpu().numpy(), [11.0, 22.0, 33.0]
+    )
+
 
 def _dtype_matches(mj_dtype: torch.dtype, mjw_dtype: torch.dtype) -> bool:
   """Checks dtypes match, allowing 64-bit CPU vs 32-bit GPU."""
@@ -1566,6 +1641,59 @@ class TorchWrapperXPU(absltest.TestCase):
           name, union["Option"], f"Essential field 'Option.{name}' missing"
       )
 
+  def test_derived_warp_rotation_matrices_match_mujoco(self):
+    """Verifies derived Warp Data rotation matrices match MjData and update live."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body name="link" pos="0 0 1" euler="0.2 0.3 0.4">
+          <joint type="free"/>
+          <inertial pos="0.01 0.02 0.03" quat="0.9 0.2 0.3 0.27" mass="1" diaginertia="1 2 3"/>
+          <geom name="g" type="box" size="0.1 0.1 0.1" quat="0.8 0.5 0.2 0.27"/>
+          <site name="s" pos="0 0 0.1" quat="0.7 0.5 0.4 0.3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    mw = mjw.put_model(m)
+    with wp.ScopedDevice(_DEVICE):
+      dw = mjw.put_data(m, d)
+      mjw.forward(mw, dw)
+    d_torch = torch_wrapper.TorchWrapper(d)
+    dw_torch = torch_wrapper.TorchWrapper(dw, nworld=1)
+
+    for actual, expected in (
+        (dw_torch.xmat, d_torch.xmat),
+        (dw_torch.ximat, d_torch.ximat),
+        (dw_torch.geom_xmat, d_torch.geom_xmat),
+        (dw_torch.site_xmat, d_torch.site_xmat),
+    ):
+      self.assertEqual(actual.shape, expected.shape)
+      self.assertEqual(actual.ndim, expected.ndim)
+      self.assertEqual(actual.dtype, torch.float32)
+      self.assertEqual(actual.device, dw_torch.xquat.device)
+      torch.testing.assert_close(
+          actual.cpu(), expected.to(torch.float32), atol=1e-5, rtol=1e-5
+      )
+    with self.assertRaises(AttributeError):
+      dw_torch.xmat[...] = torch.eye(3, device=_DEVICE)
+
+    # Mutate free-joint orientation and confirm derived xmat reflects new step.
+    d.qpos[3:7] = [0.5, 0.5, 0.5, 0.5]
+    mujoco.mj_forward(m, d)
+    dw_torch.qpos[:, 3:7] = torch.tensor([[0.5, 0.5, 0.5, 0.5]], device=_DEVICE)
+    with wp.ScopedDevice(_DEVICE):
+      mjw.forward(mw, dw)
+    torch.testing.assert_close(
+        dw_torch.xmat.cpu(),
+        d_torch.xmat.to(torch.float32),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
 
 class TorchWrapperSetConstFieldsTest(absltest.TestCase):
   """Tests that global SET_CONST* fields in torch_wrapper.py are correct.
@@ -1636,6 +1764,9 @@ class TorchWrapperSetConstFieldsTest(absltest.TestCase):
 
       discovered = set()
       for f in dataclasses.fields(type(mjw_model)):
+        ann = mjw.Model.__annotations__.get(f.name)
+        if not (isinstance(ann, wp.array) and ann.shape[0] in ("*", "nworld")):
+          continue
         val = getattr(mjw_model, f.name, None)
         if isinstance(val, wp.array) and any(
             val is out for out in launched_outputs
@@ -1989,9 +2120,12 @@ class TorchWrapperSetConstTrackingTest(parameterized.TestCase):
     self.assertEqual(changed_full, changed_fixed)
     # Catch any other Model set_const output or forward() Data field that
     # diverges if MuJoCo/mjwarp adds a new KIN0/INERT0 dependency or starts
-    # reading the skipped cam_*0/light_*0 fields in non-tracking modes.
+    # reading the skipped cam_*0/light_*0 or dof_length fields when tracking
+    # and sleep are disabled.
     for name in sorted(
-        torch_wrapper.SET_CONST_OUTPUT_FIELDS - _SKIPPED_CAMLIGHT0_FIELDS
+        torch_wrapper.SET_CONST_OUTPUT_FIELDS
+        - _SKIPPED_CAMLIGHT0_FIELDS
+        - {"dof_length"}
     ):
       np.testing.assert_allclose(
           getattr(m_fixed, name).numpy(),

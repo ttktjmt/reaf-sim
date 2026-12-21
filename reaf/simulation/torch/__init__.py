@@ -39,6 +39,7 @@ from reaf.simulation.torch._src.common import mujoco_camera_device
 from reaf.simulation.torch._src.common import multi_asset_device
 from reaf.simulation.torch._src.common import noise
 from reaf.simulation.torch._src.common import processors
+from reaf.simulation.torch._src.common import rangefinder_device
 from reaf.simulation.torch._src.common import resetter
 from reaf.simulation.torch._src.common import site_device
 from reaf.simulation.torch._src.common import spec_helper
@@ -81,9 +82,11 @@ from reaf.simulation.torch._src.common.mujoco_camera_device import RenderMode
 from reaf.simulation.torch._src.common.multi_asset_device import MultiAsset
 from reaf.simulation.torch._src.common.multi_asset_device import MultiAssetDevice
 from reaf.simulation.torch._src.common.processors import DeltaActions
+from reaf.simulation.torch._src.common.processors import EncoderBias
 from reaf.simulation.torch._src.common.processors import StochasticSubstepCommands
 from reaf.simulation.torch._src.common.processors import StochasticSubstepMeasurements
 from reaf.simulation.torch._src.common.processors import TransformActions
+from reaf.simulation.torch._src.common.rangefinder_device import RangefinderDevice
 from reaf.simulation.torch._src.common.resetter import CompositeResetter
 from reaf.simulation.torch._src.common.resetter import DomainRandomizationResetter
 from reaf.simulation.torch._src.common.resetter import NanTerminationResetter

@@ -33,10 +33,12 @@ MultiAssetDevice cannot:
 TODO(b/521643407): Support mjGEOM_HFIELD assets on static bodies.
 """
 
+from collections.abc import Mapping
 from collections.abc import Sequence
 import dataclasses
 from typing import Any
 
+from dm_env import specs
 import mujoco
 import numpy as np
 from reaf.simulation.torch._src.core import device
@@ -78,11 +80,11 @@ _GEOM_FIELDS = (
     "geom_friction",
     "geom_solref",
     "geom_solimp",
-    "geom_solmix",
     "geom_margin",
     "geom_gap",
     "geom_surfacevel",
     "geom_adhesion",
+    "geom_fluid",
 )
 _BODY_FIELDS = (
     "body_mass",
@@ -110,6 +112,7 @@ _UNUSED_GEOM_FIELDS = frozenset({
     "geom_rgba",
     "geom_margin",
     "geom_gap",
+    "geom_fluid",
 })
 
 
@@ -185,6 +188,16 @@ class MultiAssetDevice(device.Device):
   def name(self) -> str:
     return self._name
 
+  def substep_measurements_spec(self) -> Mapping[str, specs.Array]:
+    return {f"{self._name}/asset_index": specs.Array(shape=(), dtype=np.int64)}
+
+  def get_measurements(
+      self, simulator: simulator_module.Simulator
+  ) -> Mapping[str, torch.Tensor]:
+    del simulator
+    assert self._asset_index is not None
+    return {f"{self._name}/asset_index": self._asset_index}
+
   def configure_spec(
       self,
       spec: mujoco.MjSpec,
@@ -202,10 +215,15 @@ class MultiAssetDevice(device.Device):
     body.simple = False
     for geom in list(body.geoms):
       spec.delete(geom)
-    for asset_prefix, asset in zip(
-        self._asset_prefixes, self._assets, strict=True
+    for asset_prefix, asset, compiled in zip(
+        self._asset_prefixes, self._assets, self._compiled, strict=True
     ):
-      _copy_assets(spec, asset_prefix, asset.spec)
+      hull_meshes = frozenset(
+          compiled.model.mesh(m).name
+          for m in range(compiled.model.nmesh)
+          if compiled.model.mesh_graphadr[m] >= 0
+      )
+      _copy_assets(spec, asset_prefix, asset.spec, hull_meshes=hull_meshes)
     if any(key[0] == _MESH for key, _ in self._layout):
       spec.add_mesh(name=self._unused_mesh, uservert=_UNUSED_GEOM_VERTICES)
 
@@ -404,10 +422,19 @@ def _layout(
 
 
 def _copy_assets(
-    spec: mujoco.MjSpec, prefix: str, asset_spec: mujoco.MjSpec
+    spec: mujoco.MjSpec,
+    prefix: str,
+    asset_spec: mujoco.MjSpec,
+    hull_meshes: frozenset[str] = frozenset(),
 ) -> None:
   """Copies meshes, materials and textures from `asset_spec` into `spec`."""
   clone = asset_spec.copy()
+  # Deleting the temporary geoms leaves copied meshes unreferenced during
+  # scene compile; set `needhull` so MuJoCo still builds their convex hulls.
+  for name in hull_meshes:
+    mesh = clone.mesh(name)
+    if mesh is not None:
+      mesh.needhull = True
   frame = spec.worldbody.add_frame()
   attached = frame.attach_body(clone.worldbody.first_body(), prefix=prefix)
   # We are only copying meshes, materials and textures, so we can delete the

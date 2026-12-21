@@ -1,0 +1,993 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="reaf-sim PR #20 を図で理解する：タスク状態の宣言（StateSpec / TaskState）と env.get_state() / set_state()">
+<title>PR #20: タスク状態を宣言して1か所に集める</title>
+<meta name="claude:search" content="reaf-sim のプルリクエスト #20 を図とステップ送りのアニメーションで解説する日本語のビジュアルレポート。MuJoCo・REAF・reaf-sim・mujoco_playground の関係、Task Layer と Device Layer、env_mask と CUDA Graph の前提から、StateSpec・TaskState による状態の宣言と get_state / set_state の仕組みまでを順に示す。白地に細い罫線の図解で、各図は前後切り替えやステップ送りで操作できる。PR 解説、設計図解、強化学習環境のアーキテクチャ解説とも言える。">
+<link rel="stylesheet" href="kit.css" data-vr-kit>
+<style>
+/* READER   大学生程度の読者。最初の画面で「部品ごとに隠れていた状態を宣言させて1つの表に集め、
+            get_state/set_state で丸ごと保存・復元できるようにする PR」と言えること。
+   ANSWER   部品ごとに隠れていた“ステップをまたぐ状態”を宣言させて1つの表に集め、
+            env.get_state() / set_state() で丸ごと保存・復元できるようにする PR です。
+   PICTURE  hero: 状態の置き場所 Before/After（トグル）。1 宣言 2 表に集約 3 get/set 4 in-place
+            前提: 地図 / 2層トグル / 公式図+ピン / step の順（stepper）/ env_mask（stepper）/ CUDA Graph（stepper）
+            問題: リプレイのずれ（トグル）/ TargetDevice（lanes）
+            設計: 引き取り（stepper）/ StateSpec フラグ（トグル+表）/ リセット順（flow）/ _fill（コード+トグル）
+            部品: 対応表 / Metric 転置（トグル）/ DeltaActions 形（トグル）
+            影響: 移行 diff / filemap / 検証と論点
+   MARKS    is-change = PR が持ち込む仕組み・見るべき所 / is-problem = PR 前の困りごと・エラー
+            is-implicit = 未実装・暫定・物理状態など表の外 / is-added・is-removed = diff のみ
+            is-muted = scratch（持ち越さない出力バッファ） */
+.diagram .t-xs{font-size:11px}
+.legend{display:flex;flex-wrap:wrap;gap:var(--space-2) var(--space-5);margin:var(--space-3) 0 0;padding:0;list-style:none;font-size:12px;color:var(--text-3)}
+.legend li{margin:0}
+.toc{flex-wrap:wrap}
+.toc li{flex:none}
+tr.is-muted td{color:var(--text-3)}
+</style>
+</head>
+<body>
+
+<header class="band">
+  <div class="wrap head">
+    <div>
+      <h1>PR #20: タスク状態を宣言して1か所に集める</h1>
+      <p class="lead">部品ごとに隠れていた“ステップをまたぐ状態”を宣言させて1つの表に集め、 <code>env.get_state()</code> / <code>set_state()</code> で丸ごと保存・復元できるようにする PR です。</p>
+    </div>
+    <dl class="meta">
+      <dt>Source</dt><dd><a href="https://github.com/google-deepmind/reaf-sim/pull/20">google-deepmind/reaf-sim#20</a></dd>
+      <dt>State</dt><dd><span class="tag">Open</span> レビューなし</dd>
+      <dt>Commit</dt><dd><code>287d6ba</code> → <code>main</code></dd>
+      <dt>Changes</dt><dd class="num">16 files, +853 −345</dd>
+      <dt>Date</dt><dd><time>2026-12-21</time></dd>
+    </dl>
+  </div>
+  <div class="wrap">
+    <figure class="hero stepper is-toggle" data-start="last" aria-label="PR 前は状態が各部品の中に散らばっていた。PR 後は TaskState の1つの表に集まり、Environment が読み書きする。">
+      <svg class="diagram" viewBox="0 0 1040 344" width="1040" height="344" role="img" aria-label="状態の置き場所が、部品の中から1つの表へ移る">
+        <rect class="box" x="24" y="128" width="160" height="80" rx="6"/>
+        <text class="t-strong" x="104" y="156" text-anchor="middle">Environment</text>
+        <g data-step="2">
+          <text class="t-mono t-change" x="104" y="178" text-anchor="middle">get_state()</text>
+          <text class="t-mono t-change" x="104" y="196" text-anchor="middle">set_state()</text>
+        </g>
+
+        <rect class="box" x="232" y="40" width="178" height="104" rx="6"/>
+        <text class="t-strong" x="321" y="66" text-anchor="middle">ActionHistory</text>
+        <rect class="box" x="434" y="40" width="178" height="104" rx="6"/>
+        <text class="t-strong" x="523" y="66" text-anchor="middle">DeltaActions</text>
+        <rect class="box" x="636" y="40" width="178" height="104" rx="6"/>
+        <text class="t-strong" x="725" y="66" text-anchor="middle">ObservationAdapter</text>
+        <rect class="box" x="838" y="40" width="178" height="104" rx="6"/>
+        <text class="t-strong" x="927" y="66" text-anchor="middle">MetricProvider</text>
+
+        <g data-step="1">
+          <text class="t-mono" x="321" y="90" text-anchor="middle">_current_action</text>
+          <text class="t-mono" x="321" y="108" text-anchor="middle">_buffer</text>
+          <text class="t-dim" x="321" y="130" text-anchor="middle">set_actions()（暫定）</text>
+          <text class="t-mono" x="523" y="90" text-anchor="middle">_current_pos</text>
+          <text class="t-mono" x="523" y="108" text-anchor="middle">_prev_delta</text>
+          <text class="t-dim" x="523" y="130" text-anchor="middle">set_position()（暫定）</text>
+          <text class="t-mono" x="725" y="90" text-anchor="middle">_history_buffers</text>
+          <text class="t-mono" x="725" y="108" text-anchor="middle">_bias_buffers …</text>
+          <text class="t-problem" x="725" y="130" text-anchor="middle">× 戻す手段なし</text>
+          <text class="t-mono" x="927" y="90" text-anchor="middle">_step_counts</text>
+          <text class="t-mono" x="927" y="108" text-anchor="middle">_mean_sums …</text>
+          <text class="t-problem" x="927" y="130" text-anchor="middle">× 戻す手段なし</text>
+          <path class="edge is-implicit" d="M104 128V92H229" marker-end="url(#vr-arrow)"/>
+          <path class="edge is-implicit" d="M64 128V16H523V37" marker-end="url(#vr-arrow)"/>
+          <rect class="box is-implicit" x="220" y="192" width="808" height="144" rx="6"/>
+          <text class="t-dim" x="624" y="268" text-anchor="middle">状態をまとめて読む・書く場所がない</text>
+        </g>
+
+        <g data-step="2">
+          <text class="t-mono t-change" x="321" y="94" text-anchor="middle">state_spec()</text>
+          <text class="t-dim" x="321" y="114" text-anchor="middle">self.state[…]</text>
+          <text class="t-mono t-change" x="523" y="94" text-anchor="middle">state_spec()</text>
+          <text class="t-dim" x="523" y="114" text-anchor="middle">self.state[…]</text>
+          <text class="t-mono t-change" x="725" y="94" text-anchor="middle">state_spec()</text>
+          <text class="t-dim" x="725" y="114" text-anchor="middle">self.state[…]</text>
+          <text class="t-mono t-change" x="927" y="94" text-anchor="middle">state_spec()</text>
+          <text class="t-dim" x="927" y="114" text-anchor="middle">self.state[…]</text>
+          <g class="pin is-change"><circle cx="410" cy="40" r="10"/><text x="410" y="40">1</text></g>
+
+          <rect class="box is-change" x="220" y="192" width="808" height="144" rx="6"/>
+          <text class="t-strong t-change" x="236" y="214">TaskState（1つの表）</text>
+          <g class="pin is-change"><circle cx="1016" cy="192" r="10"/><text x="1016" y="192">2</text></g>
+          <rect class="box" x="232" y="228" width="178" height="76" rx="6"/>
+          <text class="t-mono" x="321" y="250" text-anchor="middle">action_history/</text>
+          <text class="t-mono" x="321" y="268" text-anchor="middle">current_action</text>
+          <text class="t-mono" x="321" y="286" text-anchor="middle">history</text>
+          <rect class="box" x="434" y="228" width="178" height="76" rx="6"/>
+          <text class="t-mono" x="523" y="250" text-anchor="middle">delta_action/</text>
+          <text class="t-mono" x="523" y="268" text-anchor="middle">current_pos</text>
+          <text class="t-mono" x="523" y="286" text-anchor="middle">prev_delta</text>
+          <rect class="box" x="636" y="228" width="178" height="76" rx="6"/>
+          <text class="t-mono" x="725" y="250" text-anchor="middle">observations/</text>
+          <text class="t-mono" x="725" y="268" text-anchor="middle">…/history · noise</text>
+          <text class="t-mono" x="725" y="286" text-anchor="middle">…/bias</text>
+          <rect class="box" x="838" y="228" width="178" height="76" rx="6"/>
+          <text class="t-mono t-xs" x="927" y="250" text-anchor="middle">FunctionalMetricProvider/</text>
+          <text class="t-mono" x="927" y="268" text-anchor="middle">step_count</text>
+          <text class="t-mono" x="927" y="286" text-anchor="middle">sum · max · last</text>
+          <path class="edge is-change" d="M321 144V225" marker-end="url(#vr-arrow-change)"/>
+          <path class="edge is-change" d="M523 144V225" marker-end="url(#vr-arrow-change)"/>
+          <path class="edge is-change" d="M725 144V225" marker-end="url(#vr-arrow-change)"/>
+          <path class="edge is-change" d="M927 144V225" marker-end="url(#vr-arrow-change)"/>
+          <text class="t-change" x="331" y="174">view で読み書き</text>
+          <path class="edge is-change" d="M104 208V264H217" marker-end="url(#vr-arrow-change)"/>
+          <text class="t-change" x="116" y="256">get / set</text>
+          <g class="pin is-change"><circle cx="128" cy="232" r="10"/><text x="128" y="232">3</text></g>
+          <text class="t-dim" x="236" y="324">書き込みは in-place（番地は固定）</text>
+          <g class="pin is-change"><circle cx="452" cy="320" r="10"/><text x="452" y="320">4</text></g>
+        </g>
+      </svg>
+      <ol class="step-notes">
+        <li data-label="PR 前">状態は各部品の private 変数。外から戻せるのは暫定 setter の2部品だけ。</li>
+        <li data-label="PR 後">部品は宣言するだけ。実体は TaskState に集まり、Environment が丸ごと読み書き。</li>
+      </ol>
+      <figcaption>状態の置き場所が、部品の中から1つの表へ移る。1 宣言 2 表に集約 3 読み書き 4 番地は固定</figcaption>
+    </figure>
+    <ul class="toc">
+      <li><a href="#s-map">地図</a></li>
+      <li><a href="#s-layers">2つの層</a></li>
+      <li><a href="#s-docs">状態の居場所</a></li>
+      <li><a href="#s-step">step の順</a></li>
+      <li><a href="#s-mask">env_mask</a></li>
+      <li><a href="#s-graph">CUDA Graph</a></li>
+      <li><a href="#s-replay">リプレイ</a></li>
+      <li><a href="#s-goal">ゴール</a></li>
+      <li><a href="#s-adopt">表への引き取り</a></li>
+      <li><a href="#s-spec">StateSpec</a></li>
+      <li><a href="#s-reset">リセット順</a></li>
+      <li><a href="#s-fill">_fill</a></li>
+      <li><a href="#s-map2">対応表</a></li>
+      <li><a href="#s-metric">転置</a></li>
+      <li><a href="#s-delta">形の確定</a></li>
+      <li><a href="#s-migrate">移行</a></li>
+      <li><a href="#s-files">ファイル</a></li>
+      <li><a href="#s-verify">検証</a></li>
+    </ul>
+  </div>
+</header>
+
+<!-- ===================== 前提 ===================== -->
+
+<section class="band" aria-labelledby="s-map">
+  <div class="wrap">
+    <h2 id="s-map">reaf-sim は REAF の設計を MuJoCo で動かす実装。PR はその Task Layer</h2>
+    <figure aria-label="mujoco_playground が reaf-sim を使い、reaf-sim は REAF の設計を継承し MuJoCo に物理を任せる。PR #20 は reaf-sim の Task Layer。">
+      <svg class="diagram" viewBox="0 0 1040 272" width="1040" height="272" role="img" aria-label="4つのリポジトリの関係。PR #20 は reaf-sim の Task Layer">
+        <rect class="box" x="24" y="16" width="992" height="56" rx="6"/>
+        <text class="t-strong" x="520" y="40" text-anchor="middle">mujoco_playground</text>
+        <text class="t-dim" x="520" y="58" text-anchor="middle">タスク集・学習・実機デプロイ</text>
+        <path class="edge" d="M520 72V101" marker-end="url(#vr-arrow)"/>
+        <text x="530" y="92">使う</text>
+
+        <rect class="zone" x="24" y="104" width="992" height="88" rx="6"/>
+        <text class="t-dim" x="40" y="124">reaf-sim（PyTorch）</text>
+        <rect class="box is-change" x="200" y="124" width="360" height="56" rx="6"/>
+        <text class="t-strong t-change" x="380" y="148" text-anchor="middle">Task Layer</text>
+        <text class="t-change" x="380" y="166" text-anchor="middle">PR #20 はここ</text>
+        <rect class="box" x="600" y="124" width="360" height="56" rx="6"/>
+        <text class="t-strong" x="780" y="148" text-anchor="middle">Device Layer</text>
+        <text class="t-dim" x="780" y="166" text-anchor="middle">シム or 実機</text>
+
+        <rect class="box" x="24" y="224" width="300" height="40" rx="6"/>
+        <text class="t-strong" x="174" y="248" text-anchor="middle">REAF：環境の設計図</text>
+        <rect class="box" x="716" y="224" width="300" height="40" rx="6"/>
+        <text class="t-strong" x="866" y="248" text-anchor="middle">MuJoCo / MuJoCo Warp</text>
+        <path class="edge" d="M174 224V195" marker-end="url(#vr-arrow)"/>
+        <text x="184" y="214">設計を継承</text>
+        <path class="edge" d="M866 224V195" marker-end="url(#vr-arrow)"/>
+        <text x="876" y="214">物理を計算</text>
+      </svg>
+      <figcaption>playground が使い、reaf-sim が実装し、REAF が設計し、MuJoCo が物理を計算する。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-layers">
+  <div class="wrap">
+    <h2 id="s-layers">境界の下だけ差し替えれば、Task Layer は実機でもそのまま動く</h2>
+    <figure class="stepper is-toggle" aria-label="Device Layer だけがシムと実機で入れ替わり、Task Layer のコードは同じ">
+      <ol class="flow">
+        <li class="node"><b>policy</b>ニューラルネット</li>
+        <li class="edge">action</li>
+        <li class="node"><b>Task Layer</b>行動 → 指令</li>
+        <li class="edge">command</li>
+        <li class="swap">
+          <div class="node is-change" data-step="1"><b>MuJoCo Warp</b>GPU で 4096 世界</div>
+          <div class="node is-change" data-step="2"><b>実機アーム</b>SO-101 · YAM</div>
+        </li>
+        <li class="edge">measurement</li>
+        <li class="node"><b>Task Layer</b>計測 → 観測・報酬</li>
+        <li class="edge">observation</li>
+        <li class="node"><b>policy</b>次の行動へ</li>
+      </ol>
+      <ol class="step-notes">
+        <li data-label="シム（学習）">学習中。 Device Layer は MuJoCo Warp。Task Layer はシムの内部を直接見ない。</li>
+        <li data-label="実機（デプロイ）">デプロイ時。 Device Layer だけ実機に替わり、Task Layer は同じコード。</li>
+      </ol>
+      <figcaption>入れ替わるのは Device Layer だけ。Task Layer は計測値しか見ないので、シムと実機で共通。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-docs">
+  <div class="wrap">
+    <h2 id="s-docs">ステップをまたぐ状態は Task Layer の部品の中にある</h2>
+    <figure class="shot">
+      <div class="shot-frame">
+        <img src="img/task-layer-docs.png" alt="reaf-sim 公式ドキュメントの Task Layer 図。Action Space から CommandsProcessor を経て Device Layer へ、計測から FeaturesProducer を経て Reward・Observation・Termination へ流れる" width="1720" height="960">
+        <span class="area" style="--x:8%;--y:45.5%;--w:19%;--h:11%"></span>
+        <span class="pin" style="--x:26.8%;--y:45.5%">1</span>
+        <span class="area" style="--x:56.8%;--y:25.8%;--w:16.6%;--h:9.6%"></span>
+        <span class="pin" style="--x:73.4%;--y:25.8%">2</span>
+        <span class="pin" style="--x:93%;--y:25.8%">3</span>
+      </div>
+      <figcaption>公式図。1 行動の履歴・積分　2 観測の履歴・ノイズ・バイアス　3 終了判定の出力置き場</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-step">
+  <div class="wrap">
+    <h2 id="s-step">step() 1回の中で、状態は決まった順に書き換わる</h2>
+    <figure class="stepper" data-start="last" aria-label="env.step() の6段階と、各段階で書き換わる状態">
+      <svg class="diagram" viewBox="0 0 1040 216" width="1040" height="216" role="img" aria-label="env.step() の6段階と、各段階で書き換わる状態">
+        <rect class="box" data-on="1" x="8" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="84" y="40" text-anchor="middle">CommandsProcessor</text>
+        <text class="t-dim" x="84" y="58" text-anchor="middle">行動 → 指令</text>
+        <rect class="box" data-on="2" x="184" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="260" y="40" text-anchor="middle">Device Layer</text>
+        <text class="t-dim" x="260" y="58" text-anchor="middle">物理を進める</text>
+        <rect class="box" data-on="3" x="360" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="436" y="40" text-anchor="middle">FeatureProducer</text>
+        <text class="t-dim" x="436" y="58" text-anchor="middle">+ 観測フック</text>
+        <rect class="box" data-on="4" x="536" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="612" y="40" text-anchor="middle">報酬・指標・終了</text>
+        <text class="t-dim" x="612" y="58" text-anchor="middle">Reward ほか</text>
+        <rect class="box" data-on="5" x="712" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="788" y="40" text-anchor="middle">観測を作る</text>
+        <text class="t-dim" x="788" y="58" text-anchor="middle">ObsAdapter</text>
+        <rect class="box" data-on="6" x="888" y="16" width="152" height="56" rx="6"/>
+        <text class="t-strong" x="964" y="40" text-anchor="middle">自動リセット</text>
+        <text class="t-dim" x="964" y="58" text-anchor="middle">LAST の世界だけ</text>
+        <path class="edge" d="M161 44H181" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M337 44H357" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M513 44H533" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M689 44H709" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M865 44H885" marker-end="url(#vr-arrow)"/>
+
+        <text class="t-dim" x="8" y="90">書き換わる状態</text>
+        <g data-step="1+">
+          <rect class="box" x="8" y="100" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="84" y="115" text-anchor="middle">current_action</text>
+          <rect class="box" x="8" y="128" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="84" y="143" text-anchor="middle">history</text>
+          <rect class="box" x="8" y="156" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="84" y="171" text-anchor="middle">current_pos</text>
+          <rect class="box" x="8" y="184" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="84" y="199" text-anchor="middle">prev_delta</text>
+        </g>
+        <g data-step="2+">
+          <rect class="box is-implicit" x="184" y="100" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="260" y="115" text-anchor="middle">qpos · qvel</text>
+          <text class="t-dim" x="260" y="143" text-anchor="middle">物理状態（シム側）</text>
+        </g>
+        <g data-step="3+">
+          <rect class="box" x="360" y="100" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="436" y="115" text-anchor="middle">obs …/history</text>
+          <rect class="box" x="360" y="128" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="436" y="143" text-anchor="middle">obs …/noise</text>
+        </g>
+        <g data-step="4+">
+          <rect class="box" x="536" y="100" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="612" y="115" text-anchor="middle">step_count · sum</text>
+          <rect class="box is-muted" x="536" y="128" width="152" height="22" rx="4"/>
+          <text class="t-mono" x="612" y="143" text-anchor="middle">termination</text>
+          <text class="t-dim" x="612" y="171" text-anchor="middle">灰色 = scratch</text>
+        </g>
+        <g data-step="5+">
+          <text class="t-dim" x="788" y="115" text-anchor="middle">読むだけ</text>
+        </g>
+        <g data-step="6+">
+          <rect class="box is-change" x="888" y="100" width="152" height="22" rx="4"/>
+          <text class="t-change" x="964" y="115" text-anchor="middle">initial に戻す</text>
+          <rect class="box" x="888" y="128" width="152" height="22" rx="4"/>
+          <text x="964" y="143" text-anchor="middle">各部品の reset()</text>
+        </g>
+      </svg>
+      <ol class="step-notes">
+        <li>行動を指令に変換。 ActionHistory と DeltaActions が状態を更新。</li>
+        <li>Device Layer が物理を1ステップ進める。物理状態はシム側。</li>
+        <li>特徴量を計算し、観測アダプタが履歴とノイズを更新。</li>
+        <li>報酬・指標・終了を計算。指標は累積を更新。</li>
+        <li>観測を作って返す。ここは読むだけ。</li>
+        <li>LAST の世界だけリセット。状態を initial に戻す。</li>
+      </ol>
+      <figcaption>各段階で書き換わる状態（下段）。破線は物理状態で、タスク状態とは別物。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-mask">
+  <div class="wrap">
+    <h2 id="s-mask">配列の先頭は世界。リセットは選んだ行だけ initial に戻す</h2>
+    <figure class="stepper" data-start="last" aria-label="env_mask で選んだ世界の行だけを torch.where で initial に戻し、copy_ で同じ番地に書き戻す">
+      <svg class="diagram" viewBox="0 0 1040 216" width="1040" height="216" role="img" aria-label="4世界×3次元の配列で、世界0と2だけを0に戻す">
+        <text class="t-dim" x="136" y="20" text-anchor="middle">env_mask</text>
+        <text class="t-dim" x="288" y="20" text-anchor="middle">buf（nworld, 3）</text>
+        <text class="t-dim" x="100" y="53" text-anchor="end">world 0</text>
+        <text class="t-dim" x="100" y="85" text-anchor="end">world 1</text>
+        <text class="t-dim" x="100" y="117" text-anchor="end">world 2</text>
+        <text class="t-dim" x="100" y="149" text-anchor="end">world 3</text>
+
+        <g data-step="2+">
+          <rect class="box is-on" x="112" y="32" width="48" height="32"/>
+          <text class="t-mono t-change" x="136" y="53" text-anchor="middle">True</text>
+          <rect class="box" x="112" y="64" width="48" height="32"/>
+          <text class="t-mono" x="136" y="85" text-anchor="middle">False</text>
+          <rect class="box is-on" x="112" y="96" width="48" height="32"/>
+          <text class="t-mono t-change" x="136" y="117" text-anchor="middle">True</text>
+          <rect class="box" x="112" y="128" width="48" height="32"/>
+          <text class="t-mono" x="136" y="149" text-anchor="middle">False</text>
+        </g>
+
+        <rect class="box" data-on="2+" x="192" y="32" width="64" height="32"/>
+        <rect class="box" data-on="2+" x="256" y="32" width="64" height="32"/>
+        <rect class="box" data-on="2+" x="320" y="32" width="64" height="32"/>
+        <rect class="box" x="192" y="64" width="64" height="32"/>
+        <rect class="box" x="256" y="64" width="64" height="32"/>
+        <rect class="box" x="320" y="64" width="64" height="32"/>
+        <rect class="box" data-on="2+" x="192" y="96" width="64" height="32"/>
+        <rect class="box" data-on="2+" x="256" y="96" width="64" height="32"/>
+        <rect class="box" data-on="2+" x="320" y="96" width="64" height="32"/>
+        <rect class="box" x="192" y="128" width="64" height="32"/>
+        <rect class="box" x="256" y="128" width="64" height="32"/>
+        <rect class="box" x="320" y="128" width="64" height="32"/>
+
+        <g data-step="1-2">
+          <text class="t-mono" x="224" y="53" text-anchor="middle">0.8</text>
+          <text class="t-mono" x="288" y="53" text-anchor="middle">1.2</text>
+          <text class="t-mono" x="352" y="53" text-anchor="middle">0.3</text>
+          <text class="t-mono" x="224" y="117" text-anchor="middle">1.4</text>
+          <text class="t-mono" x="288" y="117" text-anchor="middle">0.2</text>
+          <text class="t-mono" x="352" y="117" text-anchor="middle">0.7</text>
+        </g>
+        <g data-step="3+">
+          <text class="t-mono t-change" x="224" y="53" text-anchor="middle">0.0</text>
+          <text class="t-mono t-change" x="288" y="53" text-anchor="middle">0.0</text>
+          <text class="t-mono t-change" x="352" y="53" text-anchor="middle">0.0</text>
+          <text class="t-mono t-change" x="224" y="117" text-anchor="middle">0.0</text>
+          <text class="t-mono t-change" x="288" y="117" text-anchor="middle">0.0</text>
+          <text class="t-mono t-change" x="352" y="117" text-anchor="middle">0.0</text>
+        </g>
+        <text class="t-mono" x="224" y="85" text-anchor="middle">0.5</text>
+        <text class="t-mono" x="288" y="85" text-anchor="middle">0.9</text>
+        <text class="t-mono" x="352" y="85" text-anchor="middle">1.1</text>
+        <text class="t-mono" x="224" y="149" text-anchor="middle">0.6</text>
+        <text class="t-mono" x="288" y="149" text-anchor="middle">1.0</text>
+        <text class="t-mono" x="352" y="149" text-anchor="middle">0.4</text>
+
+        <text class="t-strong" x="448" y="48">4 世界 × 3 次元</text>
+        <text class="t-dim" x="448" y="68">nworld = 4096 なら 4096 行</text>
+        <text class="t-mono" data-step="2+" x="448" y="104">env_mask = [T, F, T, F]</text>
+        <text class="t-mono t-change" data-step="3+" x="448" y="136">torch.where(mask, 0.0, buf)</text>
+        <text class="t-mono" data-step="4+" x="448" y="168">buf.copy_(…)</text>
+        <text class="t-dim" data-step="4+" x="560" y="168">同じ番地に書き戻す</text>
+        <text class="t-problem" data-step="4+" x="448" y="204">buf[mask] = … は GPU と同期が要る</text>
+      </svg>
+      <ol class="step-notes">
+        <li>全テンソルの先頭の軸は世界。4 世界なら 4 行。</li>
+        <li>リセットする世界を env_mask で選ぶ（0 と 2）。</li>
+        <li>torch.where で選んだ行だけ initial（ここでは 0）に置き換える。</li>
+        <li>copy_ で同じ番地に書き戻す。形が一定なので GPU と同期しない。</li>
+      </ol>
+      <figcaption>世界ごとにエピソードが終わる時刻は違う。だから「選んだ行だけ戻す」が基本操作になる。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-graph">
+  <div class="wrap">
+    <h2 id="s-graph"><span class="mark is-change">4</span>CUDA Graph は番地を焼き込む。差し替えると黙ってずれる</h2>
+    <figure class="stepper" data-start="last" aria-label="録画したグラフは番地 0x7f00 に書き続ける。Python 側で配列を差し替えると番地がずれる">
+      <svg class="diagram" viewBox="0 0 1040 256" width="1040" height="256" role="img" aria-label="Python の変数、GPU メモリ、録画したグラフの関係">
+        <rect class="zone" x="24" y="24" width="256" height="184" rx="6"/>
+        <text class="t-dim" x="40" y="44">Python</text>
+        <text class="t-mono" data-step="1-2" x="40" y="72">buf = torch.zeros(…)</text>
+        <text class="t-mono t-change" data-step="3" x="40" y="72">buf.copy_(x)</text>
+        <text class="t-mono t-problem" data-step="4" x="40" y="72">self.buf = torch.zeros(…)</text>
+        <rect class="box" x="64" y="104" width="160" height="40" rx="6"/>
+        <text class="t-mono" x="144" y="128" text-anchor="middle">self.buf</text>
+
+        <rect class="zone" x="392" y="24" width="256" height="184" rx="6"/>
+        <text class="t-dim" x="408" y="44">GPU メモリ</text>
+        <rect class="box" data-cls="3:is-change" x="432" y="64" width="176" height="48" rx="6"/>
+        <text class="t-mono" x="520" y="86" text-anchor="middle">0x7f00</text>
+        <text class="t-dim" x="520" y="103" text-anchor="middle">確保した配列</text>
+        <g data-step="4">
+          <rect class="box is-problem" x="432" y="144" width="176" height="48" rx="6"/>
+          <text class="t-mono" x="520" y="166" text-anchor="middle">0x8a00</text>
+          <text class="t-dim" x="520" y="183" text-anchor="middle">新しい配列</text>
+        </g>
+
+        <rect class="zone" x="760" y="24" width="256" height="184" rx="6"/>
+        <text class="t-dim" x="776" y="44">CUDA Graph（録画）</text>
+        <text class="t-mono" data-step="2" x="776" y="72">torch.cuda.graph(g)</text>
+        <g data-step="2+">
+          <rect class="box" x="808" y="104" width="176" height="40" rx="6"/>
+          <text class="t-mono" x="896" y="128" text-anchor="middle">書く先 = 0x7f00</text>
+        </g>
+
+        <path class="edge" data-step="1-3" data-cls="3:is-change" d="M224 124H320V88H429" marker-end="url(#vr-arrow)"/>
+        <text data-step="1-3" x="300" y="80">指す</text>
+        <path class="edge is-problem draw" data-step="4" d="M224 124H320V168H429" marker-end="url(#vr-arrow-problem)"/>
+        <text class="t-problem" data-step="4" x="300" y="188">指す</text>
+        <path class="edge" data-step="2+" data-cls="3:is-change; 4:is-problem" d="M808 124H712V88H611" marker-end="url(#vr-arrow)"/>
+        <text data-step="2+" x="680" y="80">書き込む</text>
+
+        <text class="t-change" data-step="3" x="520" y="240" text-anchor="middle">Python とグラフが同じ番地を見る</text>
+        <text class="t-problem" data-step="4" x="520" y="240" text-anchor="middle">グラフは古い番地に書き続ける</text>
+      </svg>
+      <ol class="step-notes">
+        <li>配列を確保。番地は 0x7f00。</li>
+        <li>録画。グラフに書く先 0x7f00 が焼き込まれる。</li>
+        <li>in-place（ copy_ ）で書けば番地は同じ。再生しても正しい。</li>
+        <li>新しい配列に差し替えると番地が変わる。グラフは古い番地に書き続け、エラーも出ない。</li>
+      </ol>
+      <figcaption>だから状態の配列は一度確保したら差し替えない（番地は説明用の例）。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ===================== 問題 ===================== -->
+
+<section class="band" aria-labelledby="s-replay">
+  <div class="wrap">
+    <h2 id="s-replay"><span class="mark is-change">3</span>物理だけ戻すと、同じ行動でも違う指令になる</h2>
+    <figure class="stepper is-toggle" data-start="last" aria-label="DeltaActions の current_pos を戻さないとリプレイがずれ、set_state で戻すと一致する">
+      <svg class="diagram" viewBox="0 0 1040 240" width="1040" height="240" role="img" aria-label="元の実行とリプレイの current_pos の値">
+        <text class="t-dim" x="248" y="28" text-anchor="middle">t = 0</text>
+        <text class="t-dim" x="392" y="28" text-anchor="middle">t = 1</text>
+        <text class="t-dim" x="536" y="28" text-anchor="middle">t = 2</text>
+        <text class="t-dim" x="680" y="28" text-anchor="middle">t = 3</text>
+
+        <text class="t-strong" x="24" y="68">元の実行</text>
+        <rect class="box" x="200" y="44" width="96" height="40" rx="6"/>
+        <text class="t-mono" x="248" y="68" text-anchor="middle">1.0</text>
+        <rect class="box" x="344" y="44" width="96" height="40" rx="6"/>
+        <text class="t-mono" x="392" y="68" text-anchor="middle">1.5</text>
+        <rect class="box" x="488" y="44" width="96" height="40" rx="6"/>
+        <text class="t-mono" x="536" y="68" text-anchor="middle">2.0</text>
+        <rect class="box" x="632" y="44" width="96" height="40" rx="6"/>
+        <text class="t-mono" x="680" y="68" text-anchor="middle">2.5</text>
+        <path class="edge" d="M297 64H341" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M441 64H485" marker-end="url(#vr-arrow)"/>
+        <path class="edge" d="M585 64H629" marker-end="url(#vr-arrow)"/>
+
+        <path class="edge is-implicit" d="M392 84V137" marker-end="url(#vr-arrow)"/>
+        <text class="t-dim" x="402" y="114">ここから再開</text>
+
+        <text class="t-strong" x="24" y="164">リプレイ</text>
+        <rect class="box" data-cls="1:is-problem; 2:is-change" x="344" y="140" width="96" height="40" rx="6"/>
+        <rect class="box" data-cls="1:is-problem; 2:is-change" x="488" y="140" width="96" height="40" rx="6"/>
+        <path class="edge" d="M441 160H485" marker-end="url(#vr-arrow)"/>
+        <g data-step="1">
+          <text class="t-mono t-problem" x="392" y="164" text-anchor="middle">2.5</text>
+          <text class="t-mono t-problem" x="536" y="164" text-anchor="middle">3.0</text>
+          <text class="t-problem" x="608" y="164">元は 2.0。以後ずれ続ける</text>
+          <text class="t-dim" x="392" y="200" text-anchor="middle">物理は t=1、状態は t=3 のまま</text>
+        </g>
+        <g data-step="2">
+          <text class="t-mono t-change" x="392" y="164" text-anchor="middle">1.5</text>
+          <text class="t-mono t-change" x="536" y="164" text-anchor="middle">2.0</text>
+          <text class="t-change" x="608" y="164">元と一致</text>
+          <text class="t-mono t-change" x="392" y="200" text-anchor="middle">env.set_state(snap)</text>
+        </g>
+        <text class="t-mono t-dim" x="24" y="232">current_pos += 0.5 × a</text><text class="t-dim" x="216" y="232">毎回 a = +1</text>
+      </svg>
+      <ol class="step-notes">
+        <li data-label="PR 前">物理状態だけ t=1 に戻す。 current_pos は 2.5 のまま → 次は 3.0。</li>
+        <li data-label="PR 後">set_state で current_pos も 1.5 に戻す → 次は 2.0 で元と一致。</li>
+      </ol>
+      <figcaption>途中から再開するには、物理状態とタスク状態の両方を戻す必要がある。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-goal">
+  <div class="wrap">
+    <h2 id="s-goal">実機ではゴール位置を「偽のセンサ」で流し込んでいた</h2>
+    <figure aria-label="シムでは mocap の目印、実機では偽デバイス TargetDevice が同じキーでゴールを渡している。今後は set_state で渡せる">
+      <div class="lane"><p class="lane-name">シム</p>
+        <ol class="flow">
+          <li class="node"><b>MocapDevice</b>シム内の目印</li>
+          <li class="edge">計測値</li>
+          <li class="node"><b>target/mocap_pos</b>ゴール位置</li>
+          <li class="edge">使う</li>
+          <li class="node"><b>Task Layer</b>報酬・観測</li>
+        </ol>
+      </div>
+      <div class="lane"><p class="lane-name">実機（現状）</p>
+        <ol class="flow">
+          <li class="node is-problem"><b>TargetDevice</b>偽のデバイス</li>
+          <li class="edge is-problem">計測値のふり</li>
+          <li class="node"><b>target/mocap_pos</b>ゴール位置</li>
+          <li class="edge">使う</li>
+          <li class="node"><b>Task Layer</b>報酬・観測</li>
+        </ol>
+      </div>
+      <div class="lane"><p class="lane-name">今後（未着手）</p>
+        <ol class="flow">
+          <li class="node is-implicit"><b>env.set_state()</b>ゴールを書く</li>
+          <li class="edge">書く</li>
+          <li class="node is-implicit"><b>goal の状態</b>Task Layer 内</li>
+          <li class="edge">使う</li>
+          <li class="node"><b>Task Layer</b>報酬・観測</li>
+        </ol>
+      </div>
+      <p class="codehead"><span>mujoco_playground/…/pick_cube/so101/deploy/env.py</span><span>L56–58</span></p>
+      <pre class="diff"><code><span class="ln hl"># &#84;ODO(b/513593452, btaba): Replace TargetDevice with first-class TaskState</span><span class="ln hl"># baked into REAF Environment (get_state/set_state public API) once available.</span><span class="ln">class TargetDevice(reaf_device.Device):</span></code></pre>
+      <figcaption>PR #20 はこの &#84;ODO（b/513593452）の実装。playground 側の置き換えはまだ。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ===================== 設計 ===================== -->
+
+<section class="band" aria-labelledby="s-adopt">
+  <div class="wrap">
+    <h2 id="s-adopt"><span class="mark is-change">2</span>部品は宣言し、TaskLayer が1つの表に引き取る</h2>
+    <figure class="stepper" data-start="last" aria-label="部品が宣言し、TaskLayer が adopt で値をコピーして表に確保し、部品の view が表を指す。get_state は scratch 以外のコピーを返す">
+      <svg class="diagram" viewBox="0 0 1040 336" width="1040" height="336" role="img" aria-label="状態の引き取りの流れ">
+        <rect class="box" x="24" y="24" width="232" height="104" rx="6"/>
+        <text class="t-strong" x="140" y="48" text-anchor="middle">ActionHistory</text>
+        <text class="t-mono t-change" x="140" y="72" text-anchor="middle">state_spec()</text>
+        <text class="t-mono" x="140" y="94" text-anchor="middle">current_action (6,)</text>
+        <text class="t-mono" x="140" y="114" text-anchor="middle">history (2, 6)</text>
+        <g class="pin is-change"><circle cx="256" cy="24" r="10"/><text x="256" y="24">1</text></g>
+
+        <path class="edge" data-cls="3+:is-removed" d="M140 128V181" marker-end="url(#vr-arrow)"/>
+        <text class="t-mono" x="150" y="160">init_state()</text>
+        <rect class="box" data-cls="3+:is-removed" x="24" y="184" width="232" height="96" rx="6"/>
+        <text class="t-strong" x="140" y="208" text-anchor="middle">自前の TaskState</text>
+        <text class="t-mono" x="140" y="232" text-anchor="middle">current_action</text>
+        <text class="t-mono" x="140" y="252" text-anchor="middle">history</text>
+        <text class="t-removed" data-step="3+" x="140" y="272" text-anchor="middle">以後使わない</text>
+
+        <g data-step="2+">
+          <rect class="box is-change" x="392" y="16" width="400" height="312" rx="6"/>
+          <text class="t-strong t-change" x="408" y="40">TaskLayer の TaskState</text>
+          <g class="pin is-change"><circle cx="792" cy="16" r="10"/><text x="792" y="16">2</text></g>
+          <rect class="box is-muted" x="408" y="56" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="75">task_layer/termination</text>
+          <text class="t-dim" x="764" y="75" text-anchor="end">scratch</text>
+          <rect class="box" data-on="2" x="408" y="92" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="111">action_history/current_action</text>
+          <rect class="box" data-on="2" x="408" y="128" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="147">action_history/history</text>
+          <rect class="box" x="408" y="164" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="183">delta_action/current_pos …</text>
+          <rect class="box" x="408" y="200" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="219">FunctionalMetricProvider/…</text>
+          <path class="edge is-change draw" d="M256 232H320V124H405" marker-end="url(#vr-arrow-change)"/>
+          <text class="t-change" data-step="2" x="262" y="252">値をコピー</text>
+        </g>
+        <g data-step="4+">
+          <rect class="box" data-on="4" x="408" y="236" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="255">observations/policy/joint_pos/noise</text>
+          <rect class="box is-implicit" x="408" y="272" width="368" height="28" rx="4"/>
+          <text class="t-mono" x="420" y="291">actions/…（Stateful なら）</text>
+          <rect class="box" x="840" y="236" width="176" height="44" rx="6"/>
+          <text class="t-strong" x="928" y="263" text-anchor="middle">Environment</text>
+          <path class="edge" d="M840 258H779" marker-end="url(#vr-arrow)"/>
+          <text x="810" y="296" text-anchor="middle">adopt</text>
+        </g>
+        <g data-step="3+">
+          <path class="edge is-change draw" d="M256 76H352V106H405" marker-end="url(#vr-arrow-change)"/>
+          <text class="t-change" x="268" y="68">view が指す</text>
+        </g>
+        <g data-step="5">
+          <rect class="box is-change" x="840" y="56" width="176" height="128" rx="6"/>
+          <text class="t-strong t-change" x="928" y="80" text-anchor="middle">get_state()</text>
+          <text class="t-mono" x="856" y="106">action_history/…</text>
+          <text class="t-mono" x="856" y="126">delta_action/…</text>
+          <text class="t-mono" x="856" y="146">observations/…</text>
+          <text class="t-dim" x="856" y="170">scratch は入らない</text>
+          <path class="edge is-change draw" d="M792 120H837" marker-end="url(#vr-arrow-change)"/>
+          <text class="t-change" x="814" y="112" text-anchor="middle">clone</text>
+        </g>
+      </svg>
+      <ol class="step-notes">
+        <li>部品が state_spec() で宣言。単体なら init_state() で自前の表に確保。</li>
+        <li>TaskLayer が adopt。値をコピーして1つの表に確保。</li>
+        <li>部品の view が大きな表を指す。自前の配列はもう使わない。</li>
+        <li>Environment がアダプタも adopt（ observations/… ）。</li>
+        <li>get_state() は scratch 以外を clone して返す。</li>
+      </ol>
+      <figcaption>実体は TaskLayer の表に1つだけ。部品はそれを view 越しに使い、参照を自分で持たない。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-spec">
+  <div class="wrap">
+    <h2 id="s-spec"><span class="mark is-change">1</span>StateSpec のフラグで、リセットと読み書きの扱いが決まる</h2>
+    <figure class="stepper is-toggle" data-start="last" aria-label="既定の配列だけが reset で initial に戻り、persistent・共有・scratch はそのまま">
+      <svg class="diagram" viewBox="0 0 1040 168" width="1040" height="168" role="img" aria-label="4種類の配列に reset(env_mask=[T,F,T,F]) をかけた結果">
+        <text class="t-mono" x="24" y="16">reset(env_mask=[T, F, T, F])</text>
+
+        <rect class="zone" x="24" y="28" width="232" height="132" rx="6"/>
+        <text class="t-strong" x="40" y="50">既定</text>
+        <text class="t-dim" x="40" y="68">例: current_pos</text>
+        <rect class="box" data-on="2" x="44" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" x="96" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" data-on="2" x="148" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" x="200" y="84" width="44" height="32" rx="4"/>
+        <g data-step="1"><text class="t-mono" x="66" y="105" text-anchor="middle">3</text><text class="t-mono" x="170" y="105" text-anchor="middle">2</text></g>
+        <g data-step="2"><text class="t-mono t-change" x="66" y="105" text-anchor="middle">0</text><text class="t-mono t-change" x="170" y="105" text-anchor="middle">0</text></g>
+        <text class="t-mono" x="118" y="105" text-anchor="middle">5</text>
+        <text class="t-mono" x="222" y="105" text-anchor="middle">7</text>
+        <text class="t-change" data-step="2" x="40" y="146">initial に戻る</text>
+
+        <rect class="zone" x="280" y="28" width="232" height="132" rx="6"/>
+        <text class="t-strong" x="296" y="50">persistent=True</text>
+        <text class="t-dim" x="296" y="68">例: 成功回数</text>
+        <rect class="box" x="300" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" x="352" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" x="404" y="84" width="44" height="32" rx="4"/>
+        <rect class="box" x="456" y="84" width="44" height="32" rx="4"/>
+        <text class="t-mono" x="322" y="105" text-anchor="middle">3</text>
+        <text class="t-mono" x="374" y="105" text-anchor="middle">5</text>
+        <text class="t-mono" x="426" y="105" text-anchor="middle">2</text>
+        <text class="t-mono" x="478" y="105" text-anchor="middle">7</text>
+        <text class="t-dim" data-step="2" x="296" y="146">そのまま</text>
+
+        <rect class="zone" x="536" y="28" width="232" height="132" rx="6"/>
+        <text class="t-strong" x="552" y="50">per_world=False</text>
+        <text class="t-dim" x="552" y="68">全世界で1本（共有）</text>
+        <rect class="box" x="556" y="84" width="200" height="32" rx="4"/>
+        <text class="t-mono" x="656" y="105" text-anchor="middle">12</text>
+        <text class="t-dim" data-step="2" x="552" y="146">そのまま</text>
+
+        <rect class="zone" x="792" y="28" width="224" height="132" rx="6"/>
+        <text class="t-strong" x="808" y="50">scratch=True</text>
+        <text class="t-dim" x="808" y="68">例: termination</text>
+        <rect class="box is-muted" x="812" y="84" width="44" height="32" rx="4"/>
+        <rect class="box is-muted" x="864" y="84" width="44" height="32" rx="4"/>
+        <rect class="box is-muted" x="916" y="84" width="44" height="32" rx="4"/>
+        <rect class="box is-muted" x="968" y="84" width="44" height="32" rx="4"/>
+        <text class="t-mono t-dim" x="834" y="105" text-anchor="middle">·</text>
+        <text class="t-mono t-dim" x="886" y="105" text-anchor="middle">·</text>
+        <text class="t-mono t-dim" x="938" y="105" text-anchor="middle">·</text>
+        <text class="t-mono t-dim" x="990" y="105" text-anchor="middle">·</text>
+        <text class="t-dim" data-step="2" x="808" y="146">触らない</text>
+      </svg>
+      <ol class="step-notes">
+        <li data-label="reset 前">4 世界の値。 env_mask で世界 0 と 2 をリセットする。</li>
+        <li data-label="reset 後">戻るのは既定の配列だけ。他の3種はそのまま。</li>
+      </ol>
+      <div class="scroll"><table>
+        <thead><tr><th>種類</th><th><code>get_state()</code></th><th><code>set_state()</code></th><th><code>reset()</code></th></tr></thead>
+        <tbody>
+          <tr class="is-change"><td>既定</td><td>コピーを返す</td><td>mask の世界に書く</td><td>initial に戻す</td></tr>
+          <tr><td><code>persistent=True</code></td><td>コピーを返す</td><td>mask の世界に書く</td><td>そのまま</td></tr>
+          <tr><td><code>per_world=False</code></td><td>コピーを返す</td><td>mask を無視して書く</td><td>そのまま</td></tr>
+          <tr><td><code>scratch=True</code></td><td>含まない</td><td><code>KeyError</code></td><td>触らない</td></tr>
+        </tbody>
+      </table></div>
+      <figcaption>宣言の検査：scratch と persistent は両立しない。共有（per_world=False）なら persistent が必須。</figcaption>
+    </figure>
+    <details class="more"><summary>StateSpec の7項目</summary><div>
+      <div class="scroll"><table>
+        <thead><tr><th>項目</th><th>既定値</th><th>意味</th></tr></thead>
+        <tbody>
+          <tr><td><code>shape</code></td><td><code>()</code></td><td>1 世界ぶんの形</td></tr>
+          <tr><td><code>dtype</code></td><td><code>float32</code></td><td>要素の型</td></tr>
+          <tr><td><code>initial</code></td><td><code>0</code></td><td>作成時とリセット時の値。スカラーか、配列に広げられるテンソル</td></tr>
+          <tr><td><code>persistent</code></td><td><code>False</code></td><td>リセットで戻さない（エピソードをまたぐ）</td></tr>
+          <tr class="is-implicit"><td><code>checkpoint</code></td><td><code>False</code></td><td>チェックポイントに残す印。使う側はまだない</td></tr>
+          <tr><td><code>per_world</code></td><td><code>True</code></td><td>False なら全世界で1本の配列</td></tr>
+          <tr><td><code>scratch</code></td><td><code>False</code></td><td>出力用の置き場。番地だけ固定し、中身は持ち越さない</td></tr>
+        </tbody>
+      </table></div>
+    </div></details>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-reset">
+  <div class="wrap">
+    <h2 id="s-reset">リセットは「表を initial へ」→「各部品のフック」の順</h2>
+    <figure aria-label="リセットの順番。物理を戻し、表を initial に戻し、各部品の reset、観測アダプタの reset、on_begin_stepping の順">
+      <ol class="flow">
+        <li class="node"><b>EnvironmentReset</b>物理・シムを戻す</li>
+        <li class="edge">次に</li>
+        <li class="node is-added"><b>state.reset(mask)</b>表を initial へ（追加）</li>
+        <li class="edge">次に</li>
+        <li class="node"><b>各部品の reset()</b>ゴールを引くなど</li>
+        <li class="edge">次に</li>
+        <li class="node"><b>観測アダプタ reset()</b>バイアスを引き直す</li>
+        <li class="edge">最後</li>
+        <li class="node"><b>on_begin_stepping</b>ノイズ・履歴を埋める</li>
+      </ol>
+      <figcaption>TaskLayer.perform_reset の先頭に追加。部品の reset() は「initial 以外の値」を入れる場所になる。</figcaption>
+    </figure>
+    <div class="note"><b>補足</b>観測アダプタの状態も表に入るため、一度 initial に戻ってから上書きされる。結果は同じ。</div>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-fill">
+  <div class="wrap">
+    <h2 id="s-fill"><span class="mark is-change">4</span>書き込みはすべて _fill を通り、番地は動かない</h2>
+    <p class="codehead"><span>reaf/simulation/torch/_src/core/task_state.py</span><span>_fill（新規）</span></p>
+    <pre class="diff"><code><span class="ln">def _fill(buf, env_mask, value):</span><span class="ln">  if buf.requires_grad and (env_mask is None or not torch.is_grad_enabled()):</span><span class="ln hl">    buf.detach_()                       # 計算履歴だけ切る<span class="mark is-change">a</span></span><span class="ln gap">  …</span><span class="ln">  if env_mask is None:</span><span class="ln hl">    buf.copy_(value.expand_as(buf))     # 全世界、in-place<span class="mark is-change">b</span></span><span class="ln">    return</span><span class="ln">  mask = env_mask.to(buf.device).reshape(-1, *([1] * (buf.ndim - 1)))</span><span class="ln hl">  buf.copy_(torch.where(mask, value, buf))  # 選んだ世界だけ<span class="mark is-change">c</span></span></code></pre>
+    <div class="cols">
+      <figure class="stepper is-toggle" data-start="last" aria-label="detach_ は番地を変えずに、前のエピソードの計算グラフだけを切る">
+        <svg class="diagram" viewBox="0 0 496 160" width="496" height="160" role="img" aria-label="detach_ の前後">
+          <text class="t-dim" x="16" y="28">前エピソードの計算グラフ</text>
+          <rect class="box" data-cls="2:is-removed" x="16" y="48" width="72" height="32" rx="4"/>
+          <text class="t-mono" x="52" y="69" text-anchor="middle">mul</text>
+          <rect class="box" data-cls="2:is-removed" x="112" y="48" width="72" height="32" rx="4"/>
+          <text class="t-mono" x="148" y="69" text-anchor="middle">add</text>
+          <rect class="box" data-cls="2:is-removed" x="208" y="48" width="72" height="32" rx="4"/>
+          <text class="t-mono" x="244" y="69" text-anchor="middle">cat</text>
+          <path class="edge" data-cls="2:is-removed" d="M88 64H109" marker-end="url(#vr-arrow)"/>
+          <path class="edge" data-cls="2:is-removed" d="M184 64H205" marker-end="url(#vr-arrow)"/>
+          <path class="edge" data-cls="2:is-removed" d="M280 64H325" marker-end="url(#vr-arrow)"/>
+          <rect class="box" data-cls="2:is-change" x="328" y="40" width="152" height="48" rx="6"/>
+          <text class="t-strong" x="404" y="61" text-anchor="middle">buf</text>
+          <text class="t-mono t-dim" x="404" y="78" text-anchor="middle">0x7f00</text>
+          <text class="t-problem" data-step="1" x="16" y="128">古いグラフがメモリに残る</text>
+          <text class="t-change" data-step="2" x="16" y="128">番地は同じ。履歴だけ切れる</text>
+        </svg>
+        <ol class="step-notes">
+          <li data-label="detach_ 前">in-place で書いても、前の計算の履歴がぶら下がったまま。</li>
+          <li data-label="detach_ 後">detach_() で履歴だけ切る。番地は 0x7f00 のまま。</li>
+        </ol>
+        <figcaption>a は autograd 用。微分可能モード（ enable_grad=True ）でのメモリ漏れを防ぐ。</figcaption>
+      </figure>
+      <figure aria-label="detach_ を呼ぶ場面と呼ばない場面">
+        <div class="scroll"><table>
+          <thead><tr><th>場面</th><th>a <code>detach_()</code></th></tr></thead>
+          <tbody>
+            <tr><td>全体リセット（mask なし）</td><td>切る</td></tr>
+            <tr><td><code>torch.no_grad()</code> の中</td><td>切る</td></tr>
+            <tr class="is-change"><td>部分リセット + 勾配あり</td><td>切らない：他の世界の勾配を残す</td></tr>
+          </tbody>
+        </table></div>
+        <figcaption>以前は同じ関数が action_history.py と processors.py に1つずつあった。</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 部品 ===================== -->
+
+<section class="band" aria-labelledby="s-map2">
+  <div class="wrap">
+    <h2 id="s-map2">7部品の private 変数が表のキーになった（3つは scratch）</h2>
+    <figure aria-label="部品ごとの、PR 前の変数と PR 後のキー">
+      <div class="scroll"><table>
+        <thead><tr><th>部品</th><th>PR 前（private）</th><th>PR 後（キー）</th></tr></thead>
+        <tbody>
+          <tr><td>ActionHistory</td><td><code>_current_action</code> <code>_buffer</code></td><td><code>action_history/current_action</code> <code>…/history</code></td></tr>
+          <tr><td>DeltaActions</td><td><code>_current_pos</code> <code>_prev_delta</code></td><td><code>delta_action/current_pos</code> <code>…/prev_delta</code></td></tr>
+          <tr><td>FunctionalObservationAdapter</td><td><code>_history_buffers</code> <code>_noise_samples</code> <code>_bias_buffers</code></td><td><code>observations/&lt;group&gt;/&lt;term&gt;/history</code> <code>…/noise</code> <code>…/bias</code></td></tr>
+          <tr><td>FunctionalMetricProvider</td><td><code>_step_counts</code> <code>_mean_sums</code> <code>_sums</code> <code>_maxs</code> <code>_lasts</code></td><td><code>…/step_count</code> <code>…/mean_sum</code> <code>…/sum</code> <code>…/max</code> <code>…/last</code></td></tr>
+          <tr class="is-muted"><td>TaskLayer</td><td><code>_termination_buffer</code></td><td><code>task_layer/termination</code> scratch</td></tr>
+          <tr class="is-muted"><td>DefaultDiscountProvider</td><td><code>_discount</code></td><td><code>default_discount/discount</code> scratch</td></tr>
+          <tr class="is-muted"><td>FunctionalTerminationChecker</td><td><code>_result_buffer</code></td><td><code>task_terminations/result</code> scratch</td></tr>
+        </tbody>
+      </table></div>
+      <figcaption>キーの前半は部品の名前（例は pick_cube の設定）。灰色の行は持ち越さない出力置き場。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-metric">
+  <div class="wrap">
+    <h2 id="s-metric">MetricProvider は配列を転置し、先頭の軸を世界にそろえた</h2>
+    <figure class="stepper is-toggle" data-start="last" aria-label="指標×世界の配列を、世界×指標に転置した。マスクが行方向になり、他の状態と同じ処理で済む">
+      <svg class="diagram" viewBox="0 0 1040 192" width="1040" height="192" role="img" aria-label="MetricProvider の配列の向き">
+        <g data-step="1">
+          <text class="t-dim" x="228" y="28" text-anchor="middle">w0</text>
+          <text class="t-dim" x="284" y="28" text-anchor="middle">w1</text>
+          <text class="t-dim" x="340" y="28" text-anchor="middle">w2</text>
+          <text class="t-dim" x="396" y="28" text-anchor="middle">w3</text>
+          <text class="t-dim" x="188" y="61" text-anchor="end">m0</text>
+          <text class="t-dim" x="188" y="93" text-anchor="end">m1</text>
+          <rect class="box is-change" x="200" y="40" width="56" height="32"/>
+          <rect class="box" x="256" y="40" width="56" height="32"/>
+          <rect class="box is-change" x="312" y="40" width="56" height="32"/>
+          <rect class="box" x="368" y="40" width="56" height="32"/>
+          <rect class="box is-change" x="200" y="72" width="56" height="32"/>
+          <rect class="box" x="256" y="72" width="56" height="32"/>
+          <rect class="box is-change" x="312" y="72" width="56" height="32"/>
+          <rect class="box" x="368" y="72" width="56" height="32"/>
+          <text class="t-mono" x="200" y="132">(n_metric, nworld)</text>
+          <text class="t-strong" x="520" y="64">マスクは列方向（世界が2番目）</text>
+          <text class="t-mono" x="520" y="92">masked_fill_(mask, …) を配列ごとに</text>
+          <text class="t-problem" x="520" y="120">専用の reset コードが必要</text>
+        </g>
+        <g data-step="2">
+          <text class="t-dim" x="228" y="28" text-anchor="middle">m0</text>
+          <text class="t-dim" x="284" y="28" text-anchor="middle">m1</text>
+          <text class="t-dim" x="188" y="61" text-anchor="end">w0</text>
+          <text class="t-dim" x="188" y="93" text-anchor="end">w1</text>
+          <text class="t-dim" x="188" y="125" text-anchor="end">w2</text>
+          <text class="t-dim" x="188" y="157" text-anchor="end">w3</text>
+          <rect class="box is-change" x="200" y="40" width="56" height="32"/>
+          <rect class="box is-change" x="256" y="40" width="56" height="32"/>
+          <rect class="box" x="200" y="72" width="56" height="32"/>
+          <rect class="box" x="256" y="72" width="56" height="32"/>
+          <rect class="box is-change" x="200" y="104" width="56" height="32"/>
+          <rect class="box is-change" x="256" y="104" width="56" height="32"/>
+          <rect class="box" x="200" y="136" width="56" height="32"/>
+          <rect class="box" x="256" y="136" width="56" height="32"/>
+          <text class="t-mono" x="200" y="186">(nworld, n_metric)</text>
+          <text class="t-strong" x="520" y="64">マスクは行方向（世界が先頭）</text>
+          <text class="t-mono t-change" x="520" y="92">self.state.reset(env_mask)</text>
+          <text class="t-dim" x="520" y="120">stack · unbind の dim も 0 → 1 に</text>
+        </g>
+      </svg>
+      <ol class="step-notes">
+        <li data-label="PR 前">指標が行、世界が列。マスクは列方向で、専用の reset が要った。</li>
+        <li data-label="PR 後">世界が行。他の状態と同じく state.reset(env_mask) 1 行で済む。</li>
+      </ol>
+      <figcaption>表の約束「先頭の軸 = 世界」にそろえるための転置。色付きはリセットされる世界 0 と 2。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-delta">
+  <div class="wrap">
+    <h2 id="s-delta">DeltaActions は状態の形を作成時に決める（破壊的変更）</h2>
+    <figure class="stepper is-toggle" data-start="last" aria-label="以前は最初の step で配列を作り直していた。PR 後は作成時に broadcast_shapes で形を決め、合わない行動は ValueError">
+      <svg class="diagram" viewBox="0 0 1040 176" width="1040" height="176" role="img" aria-label="DeltaActions の状態の形が決まるタイミング">
+        <text class="t-dim" x="24" y="20">作成時（scale=0.5, offset=1.0）</text>
+        <text class="t-dim" x="448" y="20">最初の step</text>
+        <g data-step="1">
+          <rect class="box" x="24" y="32" width="304" height="56" rx="6"/>
+          <text class="t-strong" x="40" y="56">current_pos</text>
+          <text class="t-mono" x="40" y="76">形 (2,)</text>
+          <path class="edge" d="M328 60H445" marker-end="url(#vr-arrow)"/>
+          <text x="340" y="52">(2, 3) が来る</text>
+          <rect class="box is-problem" x="448" y="32" width="304" height="56" rx="6"/>
+          <text class="t-strong" x="464" y="56">_expand_to で作り直す</text>
+          <text class="t-problem" x="464" y="76">新しい配列 → 番地が変わる</text>
+          <text class="t-dim" x="784" y="64">CUDA Graph・表と両立しない</text>
+        </g>
+        <g data-step="2">
+          <rect class="box is-change" x="24" y="32" width="304" height="104" rx="6"/>
+          <text class="t-strong t-change" x="40" y="56">current_pos</text>
+          <text class="t-mono" x="40" y="80">broadcast_shapes(</text>
+          <text class="t-mono" x="56" y="98">(), (), action_shape=(3,))</text>
+          <text class="t-mono t-change" x="40" y="124">= (3,) → (2, 3) を確保</text>
+          <path class="edge" d="M328 60H445" marker-end="url(#vr-arrow)"/>
+          <text x="340" y="52">(2, 3) が来る</text>
+          <rect class="box is-change" x="448" y="32" width="304" height="56" rx="6"/>
+          <text class="t-strong t-change" x="464" y="66">そのまま使う</text>
+          <path class="edge is-problem" d="M328 124H445" marker-end="url(#vr-arrow-problem)"/>
+          <text class="t-problem" x="340" y="116">(2, 4) が来る</text>
+          <rect class="box is-problem" x="448" y="104" width="304" height="40" rx="6"/>
+          <text class="t-mono t-problem" x="464" y="129">ValueError: pass action_shape</text>
+          <text class="t-dim" x="784" y="60">移行：形を渡す</text>
+          <text class="t-mono" x="784" y="80">action_shape=(3,)</text>
+          <text class="t-dim" x="784" y="124">scale か offset に形があれば不要</text>
+        </g>
+      </svg>
+      <ol class="step-notes">
+        <li data-label="PR 前">作成時は (2,)。最初の行動を見て配列を作り直していた。</li>
+        <li data-label="PR 後">作成時に形を決めて確保。合わない行動は ValueError。</li>
+      </ol>
+      <figcaption>scale と offset がどちらもスカラーのときだけ action_shape が要る。SO-101 は offset が 6 要素なので影響なし。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ===================== 影響 ===================== -->
+
+<section class="band" aria-labelledby="s-migrate">
+  <div class="wrap">
+    <h2 id="s-migrate"><span class="mark is-change">3</span>暫定の setter 2つは削除。 set_state でまとめて書く</h2>
+    <figure aria-label="set_actions と set_position を set_state に置き換える。省略したキーは今の値のまま">
+      <p class="codehead"><span>移行（ docs/changelog.rst より）</span><span>env_mask = m</span></p>
+      <pre class="diff"><code><span class="ln del">- h.set_actions(cur, hist, env_mask=m)</span><span class="ln add">+ env.set_state({"action_history/current_action": cur,</span><span class="ln add">+                "action_history/history": hist}, m)</span><span class="ln del">- proc.set_position(pos, delta, env_mask=m)</span><span class="ln add">+ env.set_state({"delta_action/current_pos": pos,</span><span class="ln add">+                "delta_action/prev_delta": delta}, m)</span><span class="ln">  # 部品を単体で使うとき</span><span class="ln add">+ proc.state.fill("current_pos", pos, m)</span></code></pre>
+      <div class="scroll"><table>
+        <thead><tr><th>キーを省略したとき</th><th>旧</th><th>新</th></tr></thead>
+        <tbody>
+          <tr class="is-change"><td><code>history</code> を渡さない</td><td>全スロットを current で埋める</td><td>今の値のまま</td></tr>
+          <tr class="is-change"><td><code>prev_delta</code> を渡さない</td><td>0 にする</td><td>今の値のまま</td></tr>
+        </tbody>
+      </table></div>
+      <figcaption>キー名は部品の名前で変わる（例は pick_cube と SO-101 の設定）。省略時の挙動が変わる点に注意。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-files">
+  <div class="wrap">
+    <h2 id="s-files">変更の中心は新しい task_state.py（+318）</h2>
+    <figure aria-label="変更ファイルを4つの領域に分けた行数">
+      <div class="filemap">
+        <div><p class="fm-area">core <small>4 files, +394 −14</small></p>
+          <ul class="fm-rows">
+            <li class="fm-row is-added"><code class="fm-path">core/task_state.py</code><span class="fm-n"><ins>+318</ins> <del>−0</del></span><span class="fm-bar" style="--a:318;--d:0;--m:318"></span><span class="fm-note">StateSpec · TaskState · Stateful（新規）</span></li>
+            <li class="fm-row"><code class="fm-path">core/task_layer.py</code><span class="fm-n"><ins>+48</ins> <del>−11</del></span><span class="fm-bar" style="--a:48;--d:11;--m:318"></span><span class="fm-note">表を作り adopt、reset 順</span></li>
+            <li class="fm-row"><code class="fm-path">core/environment.py</code><span class="fm-n"><ins>+24</ins> <del>−3</del></span><span class="fm-bar" style="--a:24;--d:3;--m:318"></span><span class="fm-note">get_state / set_state</span></li>
+            <li class="fm-row"><code class="fm-path">torch/__init__.py</code><span class="fm-n"><ins>+4</ins> <del>−0</del></span><span class="fm-bar" style="--a:4;--d:0;--m:318"></span><span class="fm-note">3クラスを公開</span></li>
+          </ul>
+        </div>
+        <div><p class="fm-area">common の部品 <small>6 files, +189 −287</small></p>
+          <ul class="fm-rows">
+            <li class="fm-row"><code class="fm-path">action_history.py</code><span class="fm-n"><ins>+26</ins> <del>−98</del></span><span class="fm-bar" style="--a:26;--d:98;--m:318"></span><span class="fm-note">宣言へ、set_actions 削除</span></li>
+            <li class="fm-row"><code class="fm-path">processors.py</code><span class="fm-n"><ins>+36</ins> <del>−76</del></span><span class="fm-bar" style="--a:36;--d:76;--m:318"></span><span class="fm-note">DeltaActions、set_position 削除</span></li>
+            <li class="fm-row"><code class="fm-path">functional_metric.py</code><span class="fm-n"><ins>+50</ins> <del>−72</del></span><span class="fm-bar" style="--a:50;--d:72;--m:318"></span><span class="fm-note">宣言へ、配列を転置</span></li>
+            <li class="fm-row"><code class="fm-path">functional_observation.py · _termination.py · default_discount_provider.py</code><span class="fm-n"><ins>+77</ins> <del>−41</del></span><span class="fm-bar" style="--a:77;--d:41;--m:318"></span><span class="fm-note">履歴・ノイズ・バイアス、scratch</span></li>
+          </ul>
+        </div>
+        <div><p class="fm-area">tests <small>4 files, +192 −44</small></p>
+          <ul class="fm-rows">
+            <li class="fm-row is-added"><code class="fm-path">core/task_state_test.py</code><span class="fm-n"><ins>+147</ins> <del>−0</del></span><span class="fm-bar" style="--a:147;--d:0;--m:318"></span><span class="fm-note">6テスト（新規）</span></li>
+            <li class="fm-row"><code class="fm-path">action_history_test.py · processors_test.py · functional_metric_test.py</code><span class="fm-n"><ins>+45</ins> <del>−44</del></span><span class="fm-bar" style="--a:45;--d:44;--m:318"></span><span class="fm-note">新しい書き方に追従</span></li>
+          </ul>
+        </div>
+        <div><p class="fm-area">docs <small>2 files, +78 −0</small></p>
+          <ul class="fm-rows">
+            <li class="fm-row"><code class="fm-path">changelog.rst · user_guide/task_layer.rst</code><span class="fm-n"><ins>+78</ins> <del>−0</del></span><span class="fm-bar" style="--a:78;--d:0;--m:318"></span><span class="fm-note">破壊的変更と使い方</span></li>
+          </ul>
+        </div>
+      </div>
+      <figcaption>計 16 files, +853 −345。部品側は reset などの手書きコードが減り、差し引きで減った。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="s-verify">
+  <div class="wrap">
+    <h2 id="s-verify">テストは PR の記載で通過。論点が2つ残る</h2>
+    <div class="cols">
+      <figure aria-label="PR に記載された検証結果">
+        <ul class="checks">
+          <li class="is-done"><b>CPU: make test</b><span>747 通過 · 49 スキップ（新規 6）</span></li>
+          <li class="is-done"><b>GPU（Colab T4）</b><span>CUDA Graph を含む関連テスト</span></li>
+          <li class="is-done"><b>SO-101 リプレイ</b><span>set_state 後 20 ステップ、観測・報酬が一致</span></li>
+          <li><b>レビュー</b><span>まだなし</span></li>
+        </ul>
+        <figcaption>いずれも PR 本文の記載。この環境では実行していない（未確認）。</figcaption>
+      </figure>
+      <figure aria-label="未解決の論点と、まだ使われていない仕組み">
+        <ul class="checks">
+          <li><b>命名</b><span>StateSpec · TaskState · Stateful でよいか</span></li>
+          <li><b>出力バッファ</b><span>scratch で持つか、毎回新しく返すか</span></li>
+          <li class="is-skipped"><b>checkpoint · bind()</b><span>受け皿のみ。使う側はまだない</span></li>
+          <li class="is-skipped"><b>TargetDevice の置き換え</b><span>playground 側は未着手</span></li>
+        </ul>
+        <figcaption>上2つは PR が挙げる論点。下2つは今後の作業。</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<footer class="band sources">
+  <div class="wrap">
+    <h2>Sources</h2>
+    <ul>
+      <li><a href="https://github.com/google-deepmind/reaf-sim/pull/20">google-deepmind/reaf-sim#20</a>（本文・状態、2026-12-21 時点）</li>
+      <li><a href="https://github.com/google-deepmind/reaf-sim/pull/20/commits/287d6ba3ce19a17eff4894c28908d30c44f95cfc">commit 287d6ba</a>： <code>core/task_state.py</code> <code>core/task_layer.py</code> <code>core/environment.py</code> <code>common/*.py</code> <code>docs/changelog.rst</code></li>
+      <li><code>docs/_static/images/task_layer_architecture_light.svg</code>（reaf-sim、描画して使用）</li>
+      <li>google-deepmind/mujoco_playground： <code>tasks/manipulation/pick_cube/so101/deploy/env.py</code> L56–58、 <code>tasks/manipulation/pick_cube/so101/task.py</code></li>
+      <li>google-deepmind/reaf： <code>docs/core_concepts.md</code></li>
+      <li><a href="https://isaac-sim.github.io/IsaacLab/main/source/experimental-features/mdp2.html">Isaac Lab MDP2</a>（ task_state.py が手本として挙げる設計）</li>
+    </ul>
+  </div>
+</footer>
+
+</body>
+</html>

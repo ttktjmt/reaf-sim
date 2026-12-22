@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PR #20: タスク状態を宣言して1か所に集める</title>
-<meta name="claude:search" content="An interactive Japanese explainer of reaf-sim pull request #20, which moves the state that each task component kept privately into one TaskState table that env.get_state() and env.set_state() read and write. One diagram of the reinforcement-learning environment changes over 20 scenes as the reader steps through them, followed by five small hands-on experiments: env_mask resets, CUDA Graph addresses, replay, StateSpec flags and DeltaActions shapes. It reads like a journal figure with margin notes, in white, ink and ultramarine.">
+<meta name="claude:search" content="An interactive Japanese explainer of reaf-sim pull request #20, which gathers the state each task component kept privately into one TaskState table that env.get_state() and env.set_state() read and write. One environment diagram changes over 20 scenes, followed by five hands-on experiments (env_mask resets, CUDA Graph addresses, replay, StateSpec flags, DeltaActions shapes) and a three-level multiple-choice quiz that links each answer back to its scene. It reads like a journal figure with margin notes, in white, ink and ultramarine.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;700&family=Noto+Serif+JP:wght@600&family=Spectral:wght@500&display=swap">
@@ -244,8 +244,66 @@ th{color:var(--ink2);font-weight:600}
 .big3 span{font-size:14px;color:var(--ink2)}
 footer{padding-block:24px 40px;color:var(--ink2);font-size:14px}
 
+/* quiz */
+.quiz{--deep:light-dark(#1d2bd8,#171b5e);background:var(--deep);color:#fff}
+.quiz h2{font:500 clamp(26px,3vw,34px)/1.2 var(--serif);margin:0 0 8px;color:#fff}
+.quiz .sub{color:#fff;opacity:.85;margin:0}
+.quiz button:focus-visible,.quiz a:focus-visible{outline-color:#fff}
+.qcard button:focus-visible,.qcard a:focus-visible{outline-color:var(--acc)}
+.qtop{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:22px 0 16px}
+.lv{display:flex;flex-wrap:wrap;gap:10px;flex:1}
+.lv button{display:grid;gap:0;text-align:start;min-width:150px;padding:8px 16px;background:transparent;color:#fff;border:1.5px solid rgba(255,255,255,.55);border-radius:12px;line-height:1.45}
+.lv button:hover:not(:disabled){border-color:#fff}
+.lv b{font-size:18px}
+.lv span{font-size:14px;opacity:.85}
+.lv em{font-style:normal;font-size:14px;font-weight:600}
+.lv button[aria-selected=true]{background:#fff;color:#14110f;border-color:#fff}
+#q-copy{background:transparent;color:#fff;border-color:rgba(255,255,255,.55)}
+.qcard{background:var(--bg);color:var(--ink);border-radius:18px;padding:clamp(18px,3vw,32px);display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:18px 44px}
+.qhd{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:10px 16px;flex-wrap:wrap;color:var(--ink2);font-size:15px;margin:0}
+.qhd b{color:var(--ink)}
+.qdots{display:flex;flex-wrap:wrap;gap:6px}
+.qdots button{width:44px;min-height:44px;height:44px;padding:0;border-radius:50%;font-size:14px;font-weight:600}
+.qdots button.ok{background:var(--acc);border-color:var(--acc);color:var(--on-acc)}
+.qdots button.ng{border-color:var(--red);color:var(--red);background:var(--red-bg)}
+.qdots button.cur{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--ink)}
+.qp{font:700 clamp(19px,2vw,22px)/1.6 var(--sans);margin:0;outline:none}
+.qp code,.opt code,.fb code,.miss code{background:var(--bg2);padding:1px 5px;border-radius:5px}
+.opts{display:grid;gap:10px}
+.opt{display:flex;gap:12px;align-items:center;text-align:start;width:100%;min-height:56px;padding:10px 14px;font-size:16px;line-height:1.5}
+.opt .ol{flex:none;display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;border:1.5px solid var(--line);font-weight:700;font-size:14px}
+.opt:disabled{opacity:1;cursor:default}
+.opt.ok{border-color:var(--acc);background:var(--acc-bg)}
+.opt.ok .ol{background:var(--acc);border-color:var(--acc);color:var(--on-acc)}
+.opt.ng{border-color:var(--red);background:var(--red-bg)}
+.opt.ng .ol{background:var(--red);border-color:var(--red);color:var(--bg)}
+.opt.dim:disabled{opacity:.5}
+.fb{margin-top:14px;padding:14px 16px;border-radius:12px;border:2px solid}
+.fb.ok{border-color:var(--acc)}.fb.ng{border-color:var(--red)}
+.fb b{display:block;font-size:17px}
+.fb.ok b{color:var(--acc)}.fb.ng b{color:var(--red)}
+.fb p{margin:6px 0 2px}
+.refs{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.refs a,.refs button{min-height:44px;display:inline-flex;align-items:center;padding:6px 12px;border:1.5px solid var(--line);border-radius:10px;font-size:14px;font-weight:600;text-decoration:none;color:var(--acc);background:var(--bg)}
+.qnav{display:flex;gap:10px;margin-top:16px}
+.qnav .pri{flex:1}
+.res{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,4fr) minmax(0,8fr);gap:20px 44px}
+.score{font:500 72px/1 var(--serif);margin:6px 0 8px}
+.score small{font-size:30px;color:var(--ink2)}
+.vd{font-size:17px;margin:0}
+.res h3{font:700 18px/1.4 var(--sans);margin:0 0 8px}
+.miss{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.miss li{border-top:1px solid var(--line);padding-top:12px}
+.miss p{margin:0 0 4px}
+.lvbars{display:grid;gap:8px;margin-top:18px}
+.lvbars div{display:grid;grid-template-columns:3.5em minmax(0,1fr) 4em;gap:10px;align-items:center;font-size:14px}
+.lvbars i{display:block;height:12px;border-radius:6px;background:var(--bg2);overflow:hidden}
+.lvbars i s{display:block;height:100%;background:var(--acc);text-decoration:none}
+.lvbars span:last-child{text-align:end;font-family:var(--mono)}
+.res .qnav{grid-column:1/-1}
+
 @media(max-width:1080px){.sgrid{grid-template-columns:minmax(0,1fr)}.narr{order:-1}}
-@media(max-width:900px){.hgrid,.lab,.rgrid{grid-template-columns:minmax(0,1fr)}.rgrid>.full{grid-column:auto}}
+@media(max-width:900px){.hgrid,.lab,.rgrid,.qcard,.res{grid-template-columns:minmax(0,1fr)}.rgrid>.full{grid-column:auto}}
 @media(max-width:600px){
  table{font-size:13px}
  .br{grid-template-columns:minmax(0,1fr) auto}.br .bb{grid-column:1/-1;order:3}
@@ -279,6 +337,7 @@ footer{padding-block:24px 40px;color:var(--ink2);font-size:14px}
   <nav class="scroll" aria-label="ページ内リンク">
    <a href="#story">図で追う（20 場面）</a>
    <a href="#labs">手で試す</a>
+   <a href="#quiz">理解度クイズ</a>
    <a href="#files">変更の内訳</a>
    <a href="#migrate">移行のしかた</a>
    <a href="#verify">確認と未確定</a>
@@ -633,6 +692,22 @@ self.buf = torch.zeros(…)   <span class="cm"># 住所が変わる：グラフ�
     <div class="cmp" id="e-cmp"></div>
    </div>
   </article>
+ </div>
+</section>
+
+<section class="band quiz" id="quiz">
+ <div class="wrap">
+  <h2>理解度クイズ：3つの難易度で確かめる</h2>
+  <p class="sub">選ぶとすぐに正誤と解説が出ます。間違えた問題からは、対応する図の場面や実験に戻れます。回答はこのブラウザにだけ残ります。</p>
+  <div class="qtop">
+   <div class="lv" id="q-lv" role="tablist" aria-label="難易度">
+    <button type="button" role="tab" id="q-lv0" data-lv="0"><b>初級</b><span>全体像をつかむ</span><em id="q-s0">7 問</em></button>
+    <button type="button" role="tab" id="q-lv1" data-lv="1"><b>中級</b><span>PR の仕組み</span><em id="q-s1">7 問</em></button>
+    <button type="button" role="tab" id="q-lv2" data-lv="2"><b>上級</b><span>コードで考える</span><em id="q-s2">7 問</em></button>
+   </div>
+   <button type="button" id="q-copy">結果をコピー</button>
+  </div>
+  <div class="qcard" id="q-card" role="tabpanel" aria-live="polite"></div>
  </div>
 </section>
 
@@ -1006,6 +1081,157 @@ function drawE(){
 }
 for(const k of ['sc','of','as','in'])document.querySelectorAll(`input[name=e-${k}]`).forEach(r=>r.addEventListener('change',()=>{Es[k]=+r.value;drawE()}));
 
+/* ---------- Quiz ---------- */
+const QZ=[
+ {name:'初級',sub:'全体像をつかむ',qs:[
+  {p:'強化学習の1ステップで、環境が<b>受け取る</b>ものと<b>返す</b>ものの組み合わせは？',
+   o:['受け取る：観測　→　返す：行動','受け取る：行動　→　返す：観測・報酬・終了','受け取る：報酬　→　返す：方策','受け取る：方策の重み　→　返す：行動'],a:1,
+   e:'方策が行動を出し、環境は1ステップ進めて観測・報酬・終了（と割引）を返します。行動を出すのは方策の側です。',r:{s:1}},
+  {p:'REAF の Task Layer と Device Layer の分担として正しいのは？',
+   o:['Task Layer は物理の計算、Device Layer は報酬の計算','Task Layer は方策の学習、Device Layer はログの保存','Task Layer は観測・報酬・終了などのルール、Device Layer はロボットへの指令と計測','どちらも同じ役割で、名前が違うだけ'],a:2,
+   e:'Task Layer がタスクのルール、Device Layer が体（指令を送り、計測を受け取る）です。物理の計算は、その先にある MuJoCo の仕事です。',r:{s:2}},
+  {p:'シミュレーションで作ったタスクを実機の SO-101 で動かすとき、主に差し替えるのはどれ？',
+   o:['Device Layer','Task Layer','方策のネットワーク構造','MuJoCo Warp のソースコード'],a:0,
+   e:'体（Device Layer）を実機に替えるだけで、同じ Task Layer をそのまま使えます。これが REAF の分け方の狙いです。',r:{s:3}},
+  {p:'PR #20 が変更しているリポジトリは？',
+   o:['REAF（設計・API）','MuJoCo Warp（GPU 物理）','mujoco_playground（ロボット・タスク・学習）','reaf-sim（PyTorch 実装）'],a:3,
+   e:'PR #20 は google-deepmind/reaf-sim への変更です。playground の TargetDevice の置き換えは、まだ手を付けていません。',r:{s:4}},
+  {p:'この PR でいう「タスクの状態」に<b>当てはまらない</b>ものは？',
+   o:['ActionHistory が覚えている直前の行動','DeltaActions の目標位置','方策ネットワークの重み','観測ノイズのバイアス'],a:2,
+   e:'タスクの状態は、環境の部品が次のステップの計算に使う記憶です。方策の重みは学習する側のもので、環境の状態ではありません。',r:{s:6}},
+  {p:'関節の角度と速度（<code>qpos</code>・<code>qvel</code>）は、<code>env.get_state()</code> の結果に入る？',
+   o:['入る。TaskState が物理も持つようになった','入らない。物理の状態はシミュレータが持つ','入る。ただし実機のときだけ','入らない。PR で物理の状態は削除された'],a:1,
+   e:'get_state / set_state が扱うのはタスク側の状態で、物理の状態はシミュレータのものです（Environment の説明文）。完全に戻すには両方が要ります。',r:{s:7}},
+  {p:'PR 前、保存した時点に<b>物理だけ</b>戻してリプレイすると動きがずれた。主な原因は？',
+   o:['物理エンジンに乱数が入っているから','方策が学習で変わってしまったから','GPU の計算誤差がたまるから','目標位置などタスク側の状態が「今」の値のままだから'],a:3,
+   e:'DeltaActions は行動の差分を目標位置に足していきます。目標位置が戻らないと、同じ行動を入れても違う位置へ動きます。',r:{s:10,lab:'c'}},
+ ]},
+ {name:'中級',sub:'PR の仕組み',qs:[
+  {p:'名前が <code>action_history</code> の ActionHistory が持つ履歴は、TaskState でどんなキーになる？',
+   o:['<code>"history"</code>','<code>"action_history/history"</code>','<code>"ActionHistory.history"</code>','<code>("action_history", "history")</code>'],a:1,
+   e:'キーは「部品名/状態名」です。部品名は部品の name で、タスクでは設定の辞書のキーがそのまま使われます。',r:{s:13}},
+  {p:'部品が「自分は状態を持っている」と申告する方法は？',
+   o:['<code>state_spec()</code> で、名前 → StateSpec の辞書を返す','<code>__init__</code> で <code>self.buf = torch.zeros(…)</code> を作る','TaskLayer に <code>set_actions()</code> を登録する','環境の設定ファイルに状態の一覧を書く'],a:0,
+   e:'状態を持つ部品は state_spec() で宣言し、読み書きは self.state（StateView）越しに、その場で行います。',r:{s:12,lab:'d'}},
+  {p:'<code>perform_reset(env_mask)</code> の中で起きる順番は？',
+   o:['各部品の reset() → TaskState.reset(env_mask)','物理だけリセットし、タスクの状態は残す','TaskState.reset(env_mask) → 各部品の reset()','env_mask を無視して、すべての世界を初期化する'],a:2,
+   e:'まず表を宣言どおりの初期値に戻し、そのあと部品の reset() が新しい目標の抽選などの追加処理をします。',r:{s:16}},
+  {p:'<code>env_mask = [True, False, True, False]</code> でリセットしたとき、初期値に戻るのは？',
+   o:['世界 0 と 2 の、persistent でも scratch でもない状態','世界 1 と 3 のすべての状態','世界 0 と 2 のすべての状態（persistent も含む）','4つの世界すべての状態'],a:0,
+   e:'True の世界だけが対象です。persistent はエピソードをまたいで残り、scratch はもともと reset の対象外です。',r:{s:8,lab:'a'}},
+  {p:'<code>env.set_state({"delta_action/current_pos": pos}, env_mask=m)</code> を呼んだ。<code>"delta_action/prev_delta"</code> はどうなる？',
+   o:['0 になる','初期値に戻る','KeyError になる','今の値のまま'],a:3,
+   e:'渡さなかったキーは今の値を保ちます。PR 前の set_position() は prev_delta を省くと 0 にしていたので、移行するときは明示して渡します。',r:{sec:'migrate'}},
+  {p:'<code>scratch=True</code> の状態について正しいのは？',
+   o:['チェックポイントに必ず保存される','表に場所はあるが、get / set / reset の対象外','毎ステップ新しいメモリに確保される','全世界で1つの値を共有する'],a:1,
+   e:'scratch は毎ステップ先に書いてから読む出力用のバッファです。住所を固定するためだけに表へ置かれます。',r:{s:15}},
+  {p:'<code>persistent=True</code> の状態は、<code>reset(env_mask)</code> でどうなる？',
+   o:['値が残る（エピソード数やカリキュラムのレベル向け）','初期値に戻る','表から削除される','KeyError になる'],a:0,
+   e:'persistent はエピソードをまたいで残る状態のための印です。TaskState.reset は persistent と scratch を飛ばします。',r:{lab:'d'}},
+ ]},
+ {name:'上級',sub:'コードで考える',qs:[
+  {p:'TaskState への書き込みが、新しいテンソルの代入ではなく <code>copy_</code> や <code>fill_</code> で行われる一番の理由は？',
+   o:['copy_ のほうが計算が速いから','勾配を必ず残すため','CUDA Graph が録画したメモリの住所を変えないため','CPU と GPU の両方で動かすため'],a:2,
+   e:'CUDA Graph は録画したときの住所に書き続けます。新しいテンソルに差し替えると、グラフは古い住所に書き、エラーなしでずれます。',r:{s:18,lab:'b'}},
+  {p:'env_mask 付きの書き込みに、<code>buf[mask] = v</code> ではなく <code>buf.copy_(torch.where(mask, v, buf))</code> を使う理由として最も適切なのは？',
+   o:['torch.where は追加のメモリを使わないから','計算の形が mask の True の数に左右されず、CUDA Graph に載せやすいから','ブール値での添字は PyTorch で禁止されているから','torch.where だけが勾配を計算できるから'],a:1,
+   e:'ブール値の添字は、選ばれた数によって形が変わり、GPU との同期が起きやすくなります。torch.where は毎回同じ形で計算できます。',r:{lab:'a'}},
+  {p:'次のコードはどうなる？',c:'StateSpec(shape=(), per_world=False)',
+   o:['動く。全世界で1つの値を共有する','動く。reset のたびに初期値へ戻る','ValueError。共有の配列には persistent=True が必要','TypeError。shape に () は使えない'],a:2,
+   e:'世界で共有する配列はエピソードをまたいで残るので、persistent=True を求められます（作成時の検証）。',r:{lab:'d'}},
+  {p:'次の呼び出しはどうなる？（<code>termination</code> は scratch）',c:'env.set_state({"task_layer/termination": t})',
+   o:['書き込まれる','KeyError になる','エラーなしで無視される','次の reset まで保留される'],a:1,
+   e:'set() は、scratch を除いたキー（carried()）以外を「知らないキー」として KeyError にします。',r:{s:15,lab:'d'}},
+  {p:'<code>per_world=False</code>（共有）の配列に、<code>env_mask=[F, T, F, F]</code> 付きで set_state すると？',
+   o:['世界 1 の分だけ書き換わる','何も変わらない','mask を無視して丸ごと書き換わる','KeyError になる'],a:2,
+   e:'共有の配列には世界ごとの区別がないので、値がそのまま copy_ されます（TaskState.set の説明文どおり）。',r:{lab:'d'}},
+  {p:'PR 後の <code>DeltaActions(scale=0.5, offset=None)</code> に、形 <code>(nworld, 3)</code> の行動が来たら？',
+   o:['最初のステップで (nworld, 3) に作り直して動く','自動でブロードキャストされて動く','足りない次元は 0 で埋められる','ValueError。action_shape=(3,) を渡すよう求められる'],a:3,
+   e:'状態の形は作成時に (nworld,) と決まり、行動 × scale の (nworld, 3) と合いません。作り直していたのは PR 前の挙動です。',r:{s:19,lab:'e'}},
+  {p:'<code>_fill</code> は書き込む前に <code>buf.detach_()</code> することがある。勾配が有効なまま、<b>一部の世界だけ</b>（env_mask あり）書くときは？',
+   o:['detach しない。ほかの世界の勾配のつながりを残すため','detach する。古いグラフを必ず切るため','buf を新しいテンソルに置き換える','書き込みをやめて警告を出す'],a:0,
+   e:'detach_() するのは、全体を書くときか勾配が無効のときだけです（コードの条件）。一部だけ書くときに切ると、残りの世界の勾配のつながりまで失われます。',r:{s:18}},
+ ]},
+];
+const LET='ABCD',QKEY='reafsim-pr20-quiz-v1';
+const blankQ=()=>({lv:0,i:[0,0,0],ans:QZ.map(L=>L.qs.map(()=>null)),done:[false,false,false]});
+const okQ=x=>x&&Array.isArray(x.ans)&&x.ans.length===QZ.length&&x.ans.every((r,l)=>Array.isArray(r)&&r.length===QZ[l].qs.length)&&Array.isArray(x.i)&&Array.isArray(x.done);
+let Q=blankQ();
+try{const sv=JSON.parse(localStorage.getItem(QKEY)||'null');if(okQ(sv))Q=sv}catch(e){}
+const saveQ=()=>{try{localStorage.setItem(QKEY,JSON.stringify(Q))}catch(e){}};
+const strip=h=>{const d=document.createElement('div');d.innerHTML=h;return d.textContent};
+const score=l=>Q.ans[l].filter((a,k)=>a===QZ[l].qs[k].a).length;
+const answered=l=>Q.ans[l].filter(a=>a!==null).length;
+function refs(r){
+ let h='';
+ if(r.s)h+=`<button type="button" data-scene="${r.s}">図で見直す：場面 ${r.s}</button>`;
+ if(r.lab)h+=`<a href="#lab-${r.lab}">実験 ${r.lab.toUpperCase()} で試す</a>`;
+ if(r.sec)h+=`<a href="#${r.sec}">移行のしかたを見る</a>`;
+ return h;
+}
+function verdict(s,n){
+ if(s===n)return '全問正解。この難易度は理解できています。';
+ if(s/n>=.7)return 'ほぼ理解できています。間違えた問題だけ見直しましょう。';
+ if(s/n>=.4)return '半分ほど。右の問題を図や実験で見直すと効果的です。';
+ return 'まず図の場面を見直してから、もう一度挑戦しましょう。';
+}
+function drawQ(){
+ document.querySelectorAll('#q-lv button').forEach((b,l)=>{
+  b.setAttribute('aria-selected',l===Q.lv?'true':'false');
+  $('q-s'+l).textContent=answered(l)?`${score(l)} / ${QZ[l].qs.length} 正解`:`${QZ[l].qs.length} 問`;
+ });
+ const L=QZ[Q.lv],n=L.qs.length,card=$('q-card');
+ if(Q.done[Q.lv]){
+  const s=score(Q.lv);
+  const miss=L.qs.map((q,k)=>({q,k,a:Q.ans[Q.lv][k]})).filter(x=>x.a!==x.q.a);
+  const bars=QZ.map((M,l)=>{const t=M.qs.length,v=score(l);return `<div><span>${M.name}</span><i><s style="width:${(100*v/t).toFixed(0)}%"></s></i><span>${answered(l)?v+'/'+t:'—'}</span></div>`}).join('');
+  card.innerHTML=`<p class="qhd"><span><b>${L.name}</b> · ${L.sub} · 結果</span></p>
+<div class="res"><div><div class="score">${s}<small> / ${n}</small></div><p class="vd">${verdict(s,n)}</p><div class="lvbars">${bars}</div></div>
+<div>${miss.length?`<h3>見直すとよい問題</h3><ul class="miss">${miss.map(x=>`<li><p><b>問題 ${x.k+1}</b>　${x.q.p}${x.q.c?` <code>${x.q.c}</code>`:''}</p><p class="cap">あなた：${x.a===null?'未回答':LET[x.a]+'. '+x.q.o[x.a]}　／　正解：${LET[x.q.a]}. ${x.q.o[x.q.a]}</p><div class="refs">${refs(x.q.r)}</div></li>`).join('')}</ul>`:'<h3>間違えた問題はありません</h3><p>次の難易度に進むか、「結果をコピー」でこの結果を Claude に渡して、深掘りの質問をしてみてください。</p>'}</div>
+<div class="qnav"><button type="button" id="q-retry">この難易度をやり直す</button>${Q.lv<QZ.length-1?`<button type="button" id="q-nextlv" class="pri">${QZ[Q.lv+1].name}へ進む →</button>`:''}</div></div>`;
+  return;
+ }
+ const i=Q.i[Q.lv],q=L.qs[i],a=Q.ans[Q.lv][i];
+ const dots=L.qs.map((qq,k)=>{const x=Q.ans[Q.lv][k],c=x===null?'':x===qq.a?'ok':'ng';return `<button type="button" class="${c}${k===i?' cur':''}" data-q="${k}" aria-label="問題 ${k+1}${x===null?'':x===qq.a?'（正解）':'（不正解）'}">${k+1}</button>`}).join('');
+ const opts=q.o.map((t,k)=>{let c='';if(a!==null)c=k===q.a?'ok':k===a?'ng':'dim';return `<button type="button" class="opt ${c}" id="q-o${k}" data-o="${k}"${a!==null?' disabled':''}><span class="ol">${LET[k]}</span><span>${t}</span></button>`}).join('');
+ const fb=a===null?'':`<div class="fb ${a===q.a?'ok':'ng'}"><b>${a===q.a?'正解':'不正解：正解は '+LET[q.a]}</b><p>${q.e}</p><div class="refs">${refs(q.r)}</div></div>`;
+ card.innerHTML=`<div class="qhd"><span><b>${L.name}</b> · ${L.sub} · 問題 ${i+1} / ${n}</span><div class="qdots">${dots}</div></div>
+<div><h3 class="qp" id="q-p" tabindex="-1">${q.p}</h3>${q.c?`<pre><code>${q.c}</code></pre>`:''}</div>
+<div><div class="opts" role="group" aria-labelledby="q-p">${opts}</div>${fb}
+<div class="qnav"><button type="button" id="q-prev"${i===0?' disabled':''}>← 前の問題</button><button type="button" id="q-next" class="pri"${a===null?' disabled':''}>${i===n-1?'結果を見る':'次の問題 →'}</button></div></div>`;
+}
+function goScene(n){go(n-1);$('story').scrollIntoView({behavior:reduce.matches?'auto':'smooth',block:'start'})}
+const qFocus=id=>{const el=$(id);if(el)el.focus({preventScroll:true})};
+$('q-lv').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;Q.lv=+b.dataset.lv;saveQ();drawQ()});
+$('q-card').addEventListener('click',e=>{
+ const t=e.target.closest('button');if(!t)return;
+ const n=QZ[Q.lv].qs.length;
+ if(t.dataset.o!==undefined){const i=Q.i[Q.lv];if(Q.ans[Q.lv][i]!==null)return;Q.ans[Q.lv][i]=+t.dataset.o;saveQ();drawQ();qFocus('q-next');return}
+ if(t.dataset.q!==undefined){Q.i[Q.lv]=+t.dataset.q;saveQ();drawQ();qFocus('q-p');return}
+ if(t.dataset.scene){goScene(+t.dataset.scene);return}
+ if(t.id==='q-prev'&&Q.i[Q.lv]>0){Q.i[Q.lv]--;saveQ();drawQ();qFocus('q-p');return}
+ if(t.id==='q-next'){if(Q.i[Q.lv]<n-1)Q.i[Q.lv]++;else Q.done[Q.lv]=true;saveQ();drawQ();qFocus(Q.done[Q.lv]?'q-retry':'q-p');return}
+ if(t.id==='q-retry'){Q.ans[Q.lv]=QZ[Q.lv].qs.map(()=>null);Q.i[Q.lv]=0;Q.done[Q.lv]=false;saveQ();drawQ();qFocus('q-p');return}
+ if(t.id==='q-nextlv'){Q.lv++;saveQ();drawQ();qFocus('q-p')}
+});
+$('q-copy').addEventListener('click',async()=>{
+ const b=$('q-copy'),lines=['reaf-sim PR #20 理解度クイズの結果'];
+ QZ.forEach((L,l)=>lines.push(`${L.name}（${L.sub}）：${score(l)} / ${L.qs.length} 正解（回答 ${answered(l)} 問）`));
+ const miss=[];
+ QZ.forEach((L,l)=>L.qs.forEach((q,k)=>{const a=Q.ans[l][k];if(a!==null&&a!==q.a)miss.push(`- [${L.name} 問題${k+1}] ${strip(q.p)}${q.c?' '+q.c:''}\n  選んだ答え：${strip(q.o[a])}\n  正解：${strip(q.o[q.a])}`)}));
+ if(miss.length)lines.push('','間違えた問題：',...miss);
+ try{await navigator.clipboard.writeText(lines.join('\n'));b.textContent='コピーしました'}
+ catch(e){b.textContent='コピーできませんでした'}
+ setTimeout(()=>{b.textContent='結果をコピー'},1800);
+});
+addEventListener('claude:export',e=>{
+ try{
+  const rows=[];
+  QZ.forEach((L,l)=>L.qs.forEach((q,k)=>{const a=Q.ans[l][k];rows.push({'難易度':L.name,'問題':strip(q.p)+(q.c?' '+q.c:''),'選択肢':q.o.map((o,j)=>LET[j]+'. '+strip(o)).join(' / '),'正解':LET[q.a]+'. '+strip(q.o[q.a]),'解説':strip(q.e),'あなたの答え':a===null?'':LET[a]+'. '+strip(q.o[a])})}));
+  e.detail.setRows('#q-card',rows);
+ }catch(err){}
+});
+
 /* ---------- copy ---------- */
 $('copy').addEventListener('click',async()=>{
  const b=$('copy');
@@ -1016,7 +1242,7 @@ $('copy').addEventListener('click',async()=>{
 
 /* ---------- state across reloads ---------- */
 const hot=window.claude&&window.claude.hot;
-if(hot&&hot.snapshot)hot.snapshot(()=>({scene:cur,A,Bs,Cs,Ds,Es}));
+if(hot&&hot.snapshot)hot.snapshot(()=>({scene:cur,A,Bs,Cs,Ds,Es,Q}));
 function start(d){
  d=d||{};
  try{
@@ -1026,9 +1252,10 @@ function start(d){
   if(d.Cs)Cs=Object.assign(Cs,d.Cs);
   if(d.Ds&&Array.isArray(d.Ds.v))Ds=Object.assign(Ds,d.Ds);
   if(d.Es)Es=Object.assign(Es,d.Es);
+  if(okQ(d.Q))Q=d.Q;
  }catch(e){}
  $(`c-m${Cs.m}`).checked=true;$('c-s').value=Cs.s;
- apply(true);drawA();drawB();drawC();drawD();drawE();
+ apply(true);drawA();drawB();drawC();drawD();drawE();drawQ();
 }
 if(hot&&hot.ready)hot.ready(start);else start((hot&&hot.data)||{});
 }
